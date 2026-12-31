@@ -1,0 +1,10 @@
+node_modules/
+data/
+keys/
+.env*
+*.key
+*.sqlite*
+*.db*
+*.nook*
+coverage/
+*.log

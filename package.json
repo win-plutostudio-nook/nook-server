@@ -1,0 +1,27 @@
+{
+  "name": "nook-server",
+  "version": "1.0.0",
+  "description": "",
+  "scripts": {
+    "test": "node --test",
+    "start": "node nook.mjs serve"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/win-plutostudio-nook/nook-server.git"
+  },
+  "keywords": [],
+  "author": "",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/win-plutostudio-nook/nook-server/issues"
+  },
+  "homepage": "https://github.com/win-plutostudio-nook/nook-server#readme",
+  "dependencies": {
+    "@simplewebauthn/server": "13.3.3"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "private": true
+}

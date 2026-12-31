@@ -1,0 +1,21 @@
+services:
+  nook:
+    build: .
+    image: nook-server:1.0.0
+    container_name: nook-server
+    user: ${NOOK_UID:-1000:1000}
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    environment:
+      NOOK_ORIGIN: ${NOOK_ORIGIN:?Set HTTPS origin}
+      NOOK_LOGIN: ${NOOK_LOGIN:-}
+      NOOK_PROXY: ${NOOK_PROXY:-}
+    volumes:
+      - ${NOOK_ROOT:?Set storage root}/data:/data
+      - ${NOOK_ROOT}/keys:/keys
+      - ${NOOK_WEB_DIR:?Set Web dist path}:/web:ro

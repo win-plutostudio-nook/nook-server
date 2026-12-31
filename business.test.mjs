@@ -1,0 +1,291 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { business } from "./business.mjs";
+
+function fixture(t) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(
+    "CREATE TABLE meta(k TEXT PRIMARY KEY,v TEXT); INSERT INTO meta VALUES('workspace','test')",
+  );
+  const events = [];
+  // Opaque test tokens let us verify that SQLite receives only sealed payloads.
+  const vault = new Map();
+  const deps = {
+    db,
+    seal(value) {
+      if (value.id === "broken") throw new Error("Simulated storage failure");
+      const key = "token-" + vault.size;
+      vault.set(key, structuredClone(value));
+      return key;
+    },
+    open: (key) => structuredClone(vault.get(key)),
+    audit: (...event) => events.push(event),
+  };
+  const app = business(deps);
+  const request = (path, body, role = "write", since = "0") =>
+    app.handle({
+      path,
+      method: body === undefined ? "GET" : "POST",
+      body,
+      user: { role, id: "device" },
+      query: new URLSearchParams({ since }),
+    });
+  const push = (...changes) => request("/sync", { workspace: "test", changes });
+  const pull = (since) => request("/sync", undefined, "read", since);
+  const calls = [];
+  const fetch = t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url, ...init, data: JSON.parse(init.body) });
+    return Response.json({
+      choices: [{ message: { content: "Mock response" } }],
+    });
+  });
+  return {
+    ...app,
+    db,
+    request,
+    push,
+    pull,
+    events,
+    calls,
+    fetch,
+    restart: () => business(deps),
+  };
+}
+
+const change = (id, kind = "notes", fields = {}, base = 0) => ({
+  id,
+  kind,
+  base,
+  value: fields === null ? null : { id, ...fields },
+});
+
+test("incremental sync keeps tombstones, reports current conflicts and rolls back batches", async (t) => {
+  const { db, push, pull, events } = fixture(t);
+  assert.deepEqual(await pull(), { workspace: "test", cursor: 0, records: [] });
+  const first = await push(
+    change("same", "notes", { body: "private" }),
+    change("same", "tasks"),
+  );
+  assert.deepEqual(
+    first.records.map((r) => r.rev),
+    [1, 2],
+  );
+  assert.doesNotMatch(
+    JSON.stringify(db.prepare("SELECT * FROM sync_records").all()),
+    /private|same/,
+  );
+  const tomb = await push(change("same", "notes", null, 1));
+  assert.deepEqual(tomb.records, [
+    { kind: "notes", id: "same", rev: 3, value: null },
+  ]);
+  assert.deepEqual((await pull(2)).records, tomb.records);
+  await assert.rejects(
+    push(change("other"), change("same"), change("same", "tasks")),
+    {
+      status: 409,
+      message: "conflict",
+      records: [...tomb.records, first.records[1]],
+    },
+  );
+  await assert.rejects(push(change("missing", "notes", {}, 99)), {
+    status: 409,
+    records: [],
+  });
+  await assert.rejects(push(change("new"), change("broken")), /Simulated/);
+  assert.deepEqual(await pull(3), {
+    workspace: "test",
+    cursor: 3,
+    records: [],
+  });
+  assert.equal(events.length, 2);
+  assert.equal((await push(change("same", "notes", {}, 3))).cursor, 4);
+});
+
+test("rejects cross-workspace writes, duplicate keys, settings and malformed values", async (t) => {
+  const { request, pull, push } = fixture(t);
+  await assert.rejects(request("/sync", { changes: [], workspace: "other" }), {
+    status: 409,
+  });
+  for (const bad of [
+    change("x", "settings"),
+    change("x", "files", { content: "a=ab" }),
+    change("../x"),
+    change("x", "notes", { id: "y" }),
+    change("x", "tasks", {}, -1),
+    change("x", "chats"),
+    change("same"),
+  ])
+    await assert.rejects(push(change("same"), bad), { status: 400 });
+  await assert.rejects(pull("-1"), { status: 400 });
+  assert.equal((await pull()).cursor, 0);
+  assert.equal(
+    (
+      await push(
+        change("x", "files", { content: "YQ==" }),
+        change("x", "chats", { content: "[]" }),
+      )
+    ).cursor,
+    2,
+  );
+});
+
+test("roles protect reads, all writes, AI spending and provider settings", async (t) => {
+  const { request, handle, calls } = fixture(t);
+  assert.equal(await handle({ path: "/elsewhere" }), undefined);
+  await assert.rejects(handle({ path: "/sync" }), { status: 401 });
+  await assert.rejects(request("/today", undefined, "invalid"), {
+    status: 403,
+  });
+  for (const path of ["/today", "/chat", "/sync", "/admin/config"]) {
+    await assert.rejects(request(path, {}, "read"), { status: 403 });
+  }
+  await assert.rejects(request("/admin/config"), { status: 403 });
+  await assert.rejects(request("/admin/config", { chatKey: "test" }), {
+    status: 403,
+  });
+  await assert.rejects(
+    request("/admin/config", { provider: "https://example.invalid" }, "admin"),
+    { status: 403 },
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("partial config, secret isolation and provider changes", async (t) => {
+  const { db, request, config, configure, events } = fixture(t);
+  for (const patch of [
+    { time: "24:00" },
+    { timezone: "No/Such" },
+    { modules: ["files"] },
+    { language: "bad" },
+    { todayEnabled: 1 },
+    { chatKey: "bad\nkey" },
+    { provider: "https://user:pass@example.invalid" },
+    { provider: "http://example.invalid" },
+    { todayKeySet: true },
+  ])
+    assert.throws(() => configure(patch, true), { status: 400 });
+  await request(
+    "/admin/config",
+    { todayKey: "private-key", chatKey: "private-chat" },
+    "admin",
+  );
+  const visible = configure({ time: "20:02" });
+  assert.equal(visible.todayKeySet, true);
+  assert.equal(visible.chatKeySet, true);
+  assert.deepEqual(await request("/admin/config", undefined, "admin"), visible);
+  assert.doesNotMatch(
+    JSON.stringify([
+      visible,
+      events,
+      db.prepare("SELECT * FROM ai_state").all(),
+    ]),
+    /private/,
+  );
+  configure({ provider: "https://example.invalid/api/" }, true);
+  assert.equal(config().todayKeySet, false);
+  assert.equal(config().chatKeySet, false);
+});
+
+test("chat forwards only permitted messages with its own key and hides upstream failures", async (t) => {
+  const { request, configure, calls, fetch } = fixture(t);
+  configure(
+    {
+      provider: "https://example.invalid/v1/",
+      chatModel: "custom",
+      chatKey: "chat-only",
+      todayKey: "today-only",
+    },
+    true,
+  );
+  const chat = (role) =>
+    request("/chat", {
+      messages: [{ role, content: "hi", tools: ["ignored"] }],
+    });
+  await assert.rejects(chat("system"), { status: 400 });
+  assert.deepEqual(await chat("user"), { text: "Mock response" });
+  const [call] = calls;
+  assert.equal(call.url, "https://example.invalid/v1/chat/completions");
+  assert.equal(call.redirect, "error");
+  assert.equal(call.headers.Authorization, "Bearer chat-only");
+  assert.equal(call.data.model, "custom");
+  assert.deepEqual(call.data.messages, [{ role: "user", content: "hi" }]);
+  fetch.mock.mockImplementation(
+    async () => new Response("private diagnostic", { status: 500 }),
+  );
+  await assert.rejects(chat("user"), {
+    status: 502,
+    message: "AI provider request failed",
+  });
+});
+
+test("Toronto wall time, opt-in modules, durable daily claim, manual refresh and failed retry protection", async (t) => {
+  const { request, configure, calls, fetch, push, tick, restart, db } =
+    fixture(t);
+  const now = t.mock.method(Date, "now", () => Date.parse("2026-07-01T10:59Z"));
+  await push(
+    change("a", "tasks", { title: "include", files: ["private"] }),
+    change("b", "tasks", { deleted: 123, title: "private" }),
+    change("c", "notes", { body: "private" }),
+  );
+  assert.deepEqual(await request("/today"), { text: "", at: 0 });
+  configure({
+    modules: ["tasks"],
+    todayKey: "today-only",
+    language: "zh",
+    todayEnabled: true,
+  });
+  await tick();
+  assert.equal(calls.length, 0);
+  now.mock.mockImplementation(() => Date.parse("2026-07-01T11:00Z"));
+  await Promise.all([tick(), tick()]);
+  await restart().tick();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].body, /include/);
+  assert.match(calls[0].body, /Chinese/);
+  assert.doesNotMatch(calls[0].body, /private/);
+  assert.equal(calls[0].headers.Authorization, "Bearer today-only");
+  const saved = await request("/today", {});
+  assert.equal(calls.length, 2);
+  assert.doesNotMatch(
+    JSON.stringify(db.prepare("SELECT * FROM ai_state").all()),
+    /Mock response/,
+  );
+  now.mock.mockImplementation(() => Date.parse("2026-07-02T11:05Z"));
+  fetch.mock.mockImplementation(async () => {
+    throw new Error("private");
+  });
+  await assert.rejects(tick(), { status: 502 });
+  await restart().tick();
+  assert.equal(fetch.mock.callCount(), 3);
+  assert.deepEqual(await request("/today", undefined, "read"), saved);
+});
+
+test("manual runs are single-flight and the repeated DST hour does not re-trigger Today", async (t) => {
+  const { request, configure, tick, calls, restart } = fixture(t);
+  const now = t.mock.method(Date, "now", () => Date.parse("2026-11-01T05:30Z"));
+  configure({ time: "01:30", todayKey: "today-only" });
+  await tick();
+  assert.equal(calls.length, 0);
+  configure({ todayEnabled: true });
+  const manual = request("/today", {});
+  await assert.rejects(request("/today", {}), { status: 409 });
+  await manual;
+  now.mock.mockImplementation(() => Date.parse("2026-11-01T06:30Z"));
+  await restart().tick();
+  assert.equal(calls.length, 1);
+});
+
+test("chat downloads require opt-in and still advance the shared cursor", async (t) => {
+  const { push, pull, handle } = fixture(t);
+  await push(change("x", "chats", { content: "{}" }));
+  assert.deepEqual(await pull(), { workspace: "test", cursor: 1, records: [] });
+  const page = await handle({
+    path: "/sync",
+    method: "GET",
+    query: new URLSearchParams("since=0&chats=1"),
+    user: { role: "read" },
+  });
+  assert.equal(page.records.length, 1);
+});
