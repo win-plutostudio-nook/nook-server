@@ -1,90 +1,53 @@
-#!/usr/bin/env node
-// Standalone host command. Only the existing container opens the workspace.
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+#!/usr/bin/env bash
+# All access to SQLite, settings and keys stays inside the server container.
+set -euo pipefail
+set +x
+export LC_ALL=C
+die() {
+  printf 'nookctl: %s\n' "$*" >&2
+  exit 2
+}
+usage() {
+  cat <<'HELP'
+Nook Server  ·  nookctl COMMAND [ARGUMENTS]
 
-const container = process.env.NOOK_CONTAINER ?? "nook-server";
-const commands = {
-  status: ["", "Container state, image, start time and restarts · 服务状态"],
-  logs: [
-    "[--tail N] [-f]",
-    "Server output, last 100 lines by default · 运行日志",
-  ],
-  audit: ["", "Last 100 administrative and sync events · 活动记录"],
-  pending: ["", "List pending requests and request IDs · 待配对设备"],
-  approve: [
-    "CODE admin|write|read",
-    "Approve an eight-digit pairing code · 批准配对",
-  ],
-  deny: ["REQUEST_ID", "Reject a pending request · 拒绝配对"],
-  devices: ["", "List paired devices and device IDs · 已授权设备"],
-  revoke: ["DEVICE_ID", "Revoke one device · 撤销设备授权"],
-  config: [
-    "[set FIELD VALUE]",
-    "Show or change AI settings · 查看或修改 AI 配置",
-  ],
-  configure: ["< FILE.json", "Apply a partial JSON object · 批量修改配置"],
-  backup: [
-    "",
-    "Replace /data/latest.nook with a verified encrypted snapshot · 备份",
-  ],
-  restore: [
-    "FILE --to /data/NAME",
-    "Restore to a new directory · 恢复到新目录",
-  ],
-  recover: [
-    "--confirm",
-    "Revoke ALL devices, requests and invites · 撤销全部授权",
-  ],
-  init: ["", "Initialize a new workspace with Compose · 首次初始化"],
-  serve: ["", "Start the Compose service in the background · 启动服务"],
-  help: ["[COMMAND]", "Show command help · 查看帮助"],
-};
+  status                           Container state · 服务状态
+  logs [--tail N] [-f]             Runtime logs · 运行日志
+  audit                            Last 100 events · 活动记录
+  pending                          Pairing requests · 待配对设备
+  approve CODE admin|write|read    Approve a device · 批准配对
+  deny REQUEST_ID                  Reject pairing · 拒绝配对
+  devices                          Authorized devices · 已授权设备
+  revoke DEVICE_ID                 Revoke access · 撤销设备授权
+  config [set FIELD VALUE]         Server AI settings · 服务端 AI 配置
+  configure < FILE.json            Apply settings · 批量修改配置
+  backup                           Verify and replace latest.nook · 备份
+  restore FILE --to /data/NAME     Restore into a new directory · 恢复到新目录
+  recover --confirm                Revoke ALL access · 撤销全部授权
+  update                           Update Server, Web and CLI · 升级
+  uninstall [--confirm]            Remove service and CLI, keep data · 保留数据卸载
+  init                             Manual Compose initialization · 手动初始化
+  serve                            Manual Compose startup · 手动启动
+  help [COMMAND]                   Show command help · 查看帮助
 
-const modules = [
-  "daily",
-  "tasks",
-  "notes",
-  "boards",
-  "schedule",
-  "loans",
-  "items",
-];
-const secrets = ["todayKey", "chatKey"];
-const fields = {
-  provider: "HTTPS OpenAI-compatible base URL, e.g. https://api.example.com/v1",
-  todayEnabled: "true | false",
-  time: "HH:mm (24-hour clock)",
-  timezone: "IANA time zone, e.g. America/Toronto",
-  language: "zh | en",
-  modules: modules.join(","),
-  todayModel: "Today model ID",
-  chatModel: "Web chat model ID",
-  todayKey: "Today API key, write-only",
-  chatKey: "Web chat API key, write-only",
-};
-
-function fail(message) {
-  console.error("nookctl: " + message);
-  process.exit(2);
+Try nookctl config --help or nookctl help approve
+HELP
 }
 
-function usage(name) {
-  if (!Object.hasOwn(commands, name)) fail("Unknown command. Run nookctl help");
-  return ("nookctl " + name + " " + commands[name][0]).trim();
-}
+help_for() {
+  case "$1" in '' | -h | --help)
+    usage
+    return
+    ;;
+  esac
+  local line
+  line=$(usage | awk -v key="$1" '$1 == key && /^  / { print; exit }')
+  [[ $line ]] || die "Unknown command. Run nookctl help"
+  echo "nookctl ${line#  }"
+  case "$1" in
+    config | configure)
+      cat <<'HELP'
 
-function help(name) {
-  if (!name || name === "--help" || name === "-h") {
-    console.log("Nook Server   ·   nookctl COMMAND [ARGUMENTS]\n");
-    for (const [key, [, description]] of Object.entries(commands))
-      console.log("  " + usage(key).slice(8).padEnd(32) + description);
-    console.log("\nTry nookctl config --help or nookctl help approve");
-    return;
-  }
-  console.log(usage(name) + "\n" + commands[name][1]);
-  if (name === "config" || name === "configure") {
-    console.log(`
   nookctl config
   nookctl config set provider https://api.example.com/v1
   nookctl config set time 07:00
@@ -93,233 +56,195 @@ function help(name) {
   nookctl config clear chatKey
   nookctl configure < FILE.json
 
-Fields · 配置字段`);
-    for (const [key, description] of Object.entries(fields))
-      console.log("  " + key.padEnd(15) + description);
-    console.log(`
+Fields · 配置字段
+  provider       HTTPS OpenAI-compatible base URL
+  todayEnabled   true | false
+  time           HH:mm (24-hour clock)
+  timezone       IANA time zone, e.g. America/Toronto
+  language       zh | en
+  modules        daily,tasks,notes,boards,schedule,loans,items
+  todayModel     Today model ID
+  chatModel      Web chat model ID
+  todayKey       Today API key, write-only
+  chatKey        Web chat API key, write-only
+
 Changing provider clears BOTH previous keys. 更换服务地址会清除两个旧密钥。
 Use --stdin for keys and clear to remove one. 密钥通过标准输入传入。
-Use [] for no modules. JSON patches take a native array and boolean.`);
-  } else if (name === "approve") {
-    console.log(
-      "Check the device name with nookctl pending. Use its code within two minutes.\nadmin = administrator, write = editor, read = viewer. Temporary devices cannot be admins.\nExample   nookctl approve CODE read",
-    );
-  } else if (name === "deny" || name === "revoke") {
-    console.log(
-      "Find the ID with nookctl " + (name === "deny" ? "pending" : "devices"),
-    );
-  } else if (name === "restore") {
-    console.log(
-      "Both paths are inside the container. The target must not exist.\nnookctl restore /data/latest.nook --to /data/recovered\nThe copy has a new workspace ID and no authorized devices. The live service stays on /data.",
-    );
-  } else if (name === "recover") {
-    console.log(
-      "This immediately invalidates all access. Pair again using the server terminal.\nWorkspace records are kept. To restore a snapshot, use nookctl help restore.",
-    );
-  } else if (name === "init" || name === "serve") {
-    console.log(
-      "Run in the Nook Server checkout with Compose variables set. See README.md.",
-    );
-  } else if (name === "logs") {
-    console.log(
-      "Use -f or --follow for live output. For access and sync events run nookctl audit.",
-    );
-  }
+Use [] for no modules. JSON patches take a native array and boolean.
+HELP
+      ;;
+    approve) echo "Check nookctl pending and use the eight-digit code within two minutes. Temporary devices cannot be admins." ;;
+    deny) echo "Find the request ID with nookctl pending." ;;
+    revoke) echo "Find the device ID with nookctl devices." ;;
+    restore)
+      echo "Example  nookctl restore /data/latest.nook --to /data/recovered"
+      echo "Both paths are inside the container. A restored copy has a new workspace ID and no devices."
+      ;;
+    recover) echo "Revokes all devices, requests and invitations immediately. Workspace records are kept." ;;
+    init | serve) echo "Manual Compose only. Run from the trusted checkout with Compose variables set." ;;
+    logs) echo "Use -f or --follow for live output. For access and sync events run nookctl audit." ;;
+    update) echo "Install the official main branch and its pinned Web revision. A changed release briefly restarts the service." ;;
+    uninstall) echo "Confirm to remove the managed container and command. Data, keys and settings stay on disk." ;;
+  esac
 }
 
-function docker(args, input) {
-  const result = spawnSync("docker", args, {
-    input,
-    stdio: [input === undefined ? "ignore" : "pipe", "inherit", "inherit"],
-  });
-  if (result.error) fail("Cannot run Docker. Check PATH and Docker access.");
-  process.exitCode = result.status ?? 1;
+cmd=${1:-help}
+shift || :
+case "$cmd" in
+  help | -h | --help)
+    help_for "${1:-}"
+    exit
+    ;;
+esac
+for arg in "$@"; do
+  case "$arg" in -h | --help)
+    help_for "$cmd"
+    exit
+    ;;
+  esac
+done
+invalid() { die "Invalid arguments. Run nookctl help $cmd"; }
+manager="$HOME/.config/nook-server/current"
+container=${NOOK_CONTAINER:-nook-server}
+if [[ -f $manager/state ]]; then
+  # A replacement with the same name must never receive configuration or keys.
+  {
+    IFS= read -r name
+    IFS= read -r id
+  } <"$manager/state"
+  if [[ -z ${NOOK_CONTAINER:-} || $container == "$name" ]]; then
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || die "Invalid managed container ID."
+    container=$id
+  fi
+fi
+[[ $container =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "Invalid NOOK_CONTAINER."
+server() { exec docker exec "$container" node nook.mjs "$@" </dev/null; }
+configure() { docker exec -i "$container" node nook.mjs configure; }
+
+# Encode a single printable string for JSON. The server validates the entire patch.
+quote_string() {
+  [[ $1 != *[![:print:]]* ]] || invalid
+  local s=${1//\\/\\\\}
+  printf '"%s"' "${s//\"/\\\"}"
+}
+setting() {
+  local field=$1 val=$2 item sep='' encoded='' seen=,
+  local -a items
+  case "$field" in
+    todayKey | chatKey)
+      [[ $val == --stdin && ! -t 0 ]] || die "Pipe a key with --stdin."
+      # read -d '' detects embedded NUL and preserves every trailing newline.
+      if IFS= read -r -d '' -n 8195 val; then invalid; fi
+      val=${val%$'\n'}
+      val=${val%$'\r'}
+      [[ -n $val && ${#val} -le 8192 && $val != *[![:graph:]]* ]] || invalid
+      ;;
+    provider)
+      [[ $val =~ ^https://[^/@?#\\[:space:]]+(/[^?#\\[:space:]]*)?$ ]] || invalid
+      ;;
+    todayEnabled)
+      [[ $val == true || $val == false ]] || invalid
+      encoded=$val
+      ;;
+    language) [[ $val == en || $val == zh ]] || invalid ;;
+    time) [[ $val =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || invalid ;;
+    todayModel | chatModel | timezone) [[ -n $val ]] || invalid ;;
+    modules)
+      encoded='['
+      if [[ $val != '[]' ]]; then
+        [[ -n $val && $val != *, && $val != *[!a-z,\ ]* ]] || invalid
+        IFS=, read -ra items <<<"$val"
+        for item in "${items[@]}"; do
+          [[ $item =~ ^\ *(daily|tasks|notes|boards|schedule|loans|items)\ *$ ]] || invalid
+          item=${BASH_REMATCH[1]}
+          [[ $seen != *",$item,"* ]] || invalid
+          seen+="$item,"
+          encoded+="$sep\"$item\""
+          sep=,
+        done
+      fi
+      encoded+=']'
+      ;;
+    *) invalid ;;
+  esac
+  if [[ -z $encoded ]]; then encoded=$(quote_string "$val"); fi
+  printf '{"%s":%s}' "$field" "$encoded" | configure
 }
 
-function server(...args) {
-  docker(["exec", container, "node", "nook.mjs", ...args]);
-}
-
-function stdin() {
-  if (process.stdin.isTTY) fail("Pipe input or redirect a protected file.");
-  try {
-    return readFileSync(0, "utf8");
-  } catch {
-    fail("Cannot read standard input.");
-  }
-}
-
-function configure(patch) {
-  if (
-    !patch ||
-    typeof patch !== "object" ||
-    Array.isArray(patch) ||
-    !Object.keys(patch).length ||
-    Object.keys(patch).some((k) => !Object.hasOwn(fields, k))
-  )
-    fail("Expected an object with known settings. Run nookctl config --help");
-  if (Object.hasOwn(patch, "provider")) {
-    const value = patch.provider;
-    const url = typeof value === "string" && URL.parse(value);
-    if (
-      !url ||
-      !/^https:\/\/[^/]/i.test(value) ||
-      url.username ||
-      url.password ||
-      /[?#\\\s]/.test(value)
-    )
-      fail(
-        "Use an HTTPS provider base URL without credentials, query or fragment.",
-      );
-  }
-  // Let the server validate the patch atomically. Never pass its values in argv.
-  docker(
-    ["exec", "-i", container, "node", "nook.mjs", "configure"],
-    JSON.stringify(patch),
-  );
-}
-
-function setting(field, value) {
-  if (secrets.includes(field)) {
-    if (value !== "--stdin") fail("Use --stdin for API keys.");
-    const key = stdin().replace(/\r?\n$/, "");
-    if (!/^[!-~]{1,8192}$/.test(key))
-      fail(
-        "Expected a non-empty, single-line API key. Use config clear to remove it.",
-      );
-    return key;
-  }
-  if (field === "todayEnabled") {
-    if (!["true", "false"].includes(value)) fail("Use true or false.");
-    return value === "true";
-  }
-  if (field === "modules") {
-    const items = value === "[]" ? [] : value.split(",").map((s) => s.trim());
-    if (
-      items.some((k) => !modules.includes(k)) ||
-      new Set(items).size !== items.length
-    )
-      fail("Expected unique module names. Run nookctl config --help");
-    return items;
-  }
-  if (field === "time" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(value))
-    fail("Use HH:mm in 24-hour time.");
-  if (field === "language" && !["zh", "en"].includes(value))
-    fail("Use zh or en.");
-  return value;
-}
-
-function main([name, ...args]) {
-  if (!name || name === "help") return help(args[0]);
-  if (name === "--help" || name === "-h") return help();
-  if (args.includes("--help") || args.includes("-h")) return help(name);
-  const invalid = () =>
-    fail("Usage: " + usage(name) + "\nRun nookctl " + name + " --help");
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(container))
-    fail("Invalid NOOK_CONTAINER.");
-  const [a, b, c] = args;
-  switch (name) {
-    case "status":
-      if (args.length) invalid();
-      return docker([
-        "container",
-        "inspect",
-        "--format",
-        "{{.Name}}  {{.State.Status}}  {{.Config.Image}}\nStarted  {{.State.StartedAt}}\nRestarts {{.RestartCount}}",
-        container,
-      ]);
-    case "logs": {
-      let tail = "100",
-        follow = false;
-      while (args.length) {
-        const flag = args.shift();
-        if (flag === "-f" || flag === "--follow") follow = true;
-        else if (flag === "--tail" && /^\d+$/.test(args[0]))
-          tail = args.shift();
-        else invalid();
-      }
-      return docker([
-        "logs",
-        "--tail",
-        tail,
-        ...(follow ? ["--follow"] : []),
-        container,
-      ]);
-    }
-    case "config":
-      if (!args.length) return server("config");
-      if (a === "clear" && args.length === 2 && secrets.includes(b))
-        return configure({ [b]: "" });
-      if (a !== "set" || args.length !== 3 || !Object.hasOwn(fields, b))
-        invalid();
-      return configure({ [b]: setting(b, c) });
-    case "configure": {
-      if (args.length) invalid();
-      const text = stdin();
-      let patch;
-      try {
-        patch = JSON.parse(text);
-      } catch {
-        fail("Invalid JSON on standard input.");
-      }
-      return configure(patch);
-    }
-    case "init":
-    case "serve": {
-      if (args.length || container !== "nook-server") invalid();
-      const action =
-        name === "init"
-          ? ["run", "--rm", "nook", "init"]
-          : ["up", "-d", "nook"];
-      return docker(["compose", "-f", "./compose.yaml", ...action]);
-    }
-    case "restore":
-      if (
-        args.length !== 3 ||
-        b !== "--to" ||
-        !/^\/data\/[\w.-]+\.nook$/.test(a) ||
-        !/^\/data\/[\w-]+$/.test(c)
-      )
-        invalid();
-      return docker([
-        "exec",
-        "-e",
-        "NOOK_HOME=" + c,
-        container,
-        "node",
-        "nook.mjs",
-        "restore",
-        a,
-      ]);
-    case "recover":
-      if (args.length !== 1 || a !== "--confirm") invalid();
-      break;
-    case "approve":
-      if (
-        args.length !== 2 ||
-        !/^\d{8}$/.test(a) ||
-        !["admin", "write", "read"].includes(b)
-      )
-        invalid();
-      break;
-    case "deny":
-    case "revoke":
-      if (
-        args.length !== 1 ||
-        !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(a)
-      )
-        invalid();
-      break;
-    case "pending":
-    case "devices":
-    case "audit":
-    case "backup":
-      if (args.length) invalid();
-      break;
-    default:
-      invalid();
-  }
-  return server(name, ...args);
-}
-
-main(process.argv.slice(2));
+# Only configuration input ever crosses the Docker stdin boundary.
+case "$cmd" in
+  config | configure | uninstall) ;;
+  *) exec </dev/null ;;
+esac
+case "$cmd" in
+  status)
+    (($# == 0)) || invalid
+    exec docker container inspect --format '{{.Name}}  {{.State.Status}}  {{.Config.Image}}
+Started  {{.State.StartedAt}}
+Restarts {{.RestartCount}}' "$container"
+    ;;
+  logs)
+    tail=100
+    flags=()
+    while (($#)); do
+      case "$1" in
+        -f | --follow) flags=(--follow) ;;
+        --tail)
+          [[ ${2:-} =~ ^[0-9]+$ ]] || invalid
+          tail=$2
+          shift
+          ;;
+        *) invalid ;;
+      esac
+      shift
+    done
+    exec docker logs --tail "$tail" "${flags[@]}" "$container"
+    ;;
+  config)
+    if (($# == 0)); then server config; fi
+    if [[ $# == 2 && $1 == clear && ($2 == todayKey || $2 == chatKey) ]]; then
+      printf '{"%s":""}' "$2" | configure
+    elif [[ $# == 3 && $1 == set ]]; then
+      setting "$2" "$3"
+    else invalid; fi
+    ;;
+  configure)
+    [[ $# == 0 && ! -t 0 ]] || invalid
+    if IFS= read -r -d '' -n 65537 patch; then invalid; fi
+    [[ $patch =~ ^[[:space:]]*\{.*\}[[:space:]]*$ ]] || invalid
+    printf '%s' "$patch" | configure
+    ;;
+  update | uninstall)
+    if [[ $cmd == update ]]; then
+      (($# == 0)) || invalid
+    else [[ $# == 0 || ($# == 1 && $1 == --confirm) ]] || invalid; fi
+    [[ -x $manager/install.sh ]] || die "Run ./install.sh in the Nook Server checkout first."
+    exec "$manager/install.sh" "--$cmd" "$@"
+    ;;
+  init | serve)
+    [[ $# == 0 && $container == nook-server && ! -e $manager/state ]] || invalid
+    if [[ $cmd == init ]]; then exec docker compose -f ./compose.yaml run --rm nook init; fi
+    exec docker compose -f ./compose.yaml up -d nook
+    ;;
+  restore)
+    [[ $# == 3 && $1 =~ ^/data/[[:alnum:]_.-]+\.nook$ && $2 == --to && $3 =~ ^/data/[[:alnum:]_-]+$ ]] || invalid
+    exec docker exec -e "NOOK_HOME=$3" "$container" node nook.mjs restore "$1"
+    ;;
+  recover)
+    [[ $# == 1 && $1 == --confirm ]] || invalid
+    server "$cmd" "$@"
+    ;;
+  approve)
+    [[ $# == 2 && $1 =~ ^[0-9]{8}$ && $2 =~ ^(admin|write|read)$ ]] || invalid
+    server "$cmd" "$@"
+    ;;
+  deny | revoke)
+    [[ $# == 1 && $1 =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] || invalid
+    server "$cmd" "$@"
+    ;;
+  pending | devices | audit | backup)
+    (($# == 0)) || invalid
+    server "$cmd"
+    ;;
+  *) invalid ;;
+esac

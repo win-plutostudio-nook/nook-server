@@ -237,3 +237,34 @@ test("configuration sends typed JSON and secrets only through stdin", (t) => {
     assert.deepEqual(JSON.parse(calls[0].input), expected);
   }
 });
+
+test("the host CLI handles quotes, input boundaries and help without host Node", (t) => {
+  const run = fixture(t);
+  const noNode = { PATH: "/usr/bin:/bin" };
+  for (const args of [
+    ["help"],
+    ["update", "--help"],
+    ["uninstall", "--help"],
+  ]) {
+    const r = run(args, "", noNode);
+    assert.equal(r.status, 0, r.output);
+    assert.deepEqual(r.calls, []);
+  }
+  for (const value of [dummy + "\n\n", dummy + "\0", "a".repeat(8193), ""]) {
+    const r = run(["config", "set", "todayKey", "--stdin"], value);
+    assert.notEqual(r.status, 0);
+    assert.deepEqual(r.calls, []);
+  }
+  const key = dummy + '\\"!$()';
+  const saved = run(["config", "set", "todayKey", "--stdin"], key + "\r\n");
+  assert.deepEqual(JSON.parse(saved.calls[0].input), { todayKey: key });
+  for (const args of [
+    ["update", "main"],
+    ["uninstall", "--force"],
+    ["uninstall", "--confirm"],
+  ]) {
+    const result = run(args);
+    assert.notEqual(result.status, 0);
+    assert.deepEqual(result.calls, []);
+  }
+});
