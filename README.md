@@ -48,3 +48,7 @@ Keep both key files separately backed up. A startup and hourly check maintains o
 The target must not exist. Restore authenticates the snapshot, checks database integrity, resets device access and rotates the workspace ID. Verify before switching the service to the recovered directory. Restoring a snapshot may restore previous provider keys. Recheck config before starting.
 
 The protocol uses /api/v1, record revisions, atomic batches, and retained tombstones. The upload limit is 32 MiB per request. Keep adequate memory and disk space for snapshots and initial reads. Never synchronize the database file directly. There is no automatic public registration.
+
+## Interoperability check
+
+After installing dependencies in sibling checkouts named `desktop`, `server` and `web`, run `../desktop/node_modules/.bin/tsx integration/roundtrip.ts` here. This checks the two client sync implementations against the encrypted server store. It uses synthetic records, memory-backed browser storage and simulated Tauri IPC. It never reads a personal database or calls an AI provider.
