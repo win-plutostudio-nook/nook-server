@@ -19,6 +19,8 @@ const defaults = {
   provider: "https://api.openai.com/v1",
   todayModel: "gpt-4o-mini",
   chatModel: "gpt-4o-mini",
+  todayMaxTokens: null,
+  chatMaxTokens: null,
   todayKey: "",
   chatKey: "",
 };
@@ -111,6 +113,11 @@ function validateConfig(patch, cli) {
           !value.includes("#"),
         "Expected an HTTPS provider base URL",
       );
+    } else if (key === "todayMaxTokens" || key === "chatMaxTokens") {
+      check(
+        value === null || (Number.isSafeInteger(value) && value > 0),
+        "Use a positive integer or null for the provider default",
+      );
     } else if (key === "todayEnabled") check(typeof value === "boolean");
     else if (key === "language") check(["zh", "en"].includes(value));
     else if (key === "modules") {
@@ -150,15 +157,32 @@ function chatMessages(body) {
   });
 }
 
+// Only fixed reason codes may leave this boundary. Provider responses, transport
+// errors and prompts can all contain private workspace data.
+function providerFailure(aiReason) {
+  fail("AI provider request failed", 502, { aiReason });
+}
+
+function rejectionReason(status) {
+  if (status === 401 || status === 403) return "auth";
+  if (status === 402) return "billing";
+  if (status === 408 || status === 504) return "timeout";
+  if (status === 429) return "rate_limit";
+  return status >= 500 ? "unavailable" : "request";
+}
+
 async function complete(settings, feature, messages) {
   const key = settings[feature + "Key"];
   if (!key) fail("AI key is not configured");
   const url = settings.provider.replace(/\/+$/, "") + "/chat/completions";
+  const maxTokens = settings[feature + "MaxTokens"];
+  const signal = AbortSignal.timeout(60000);
+  let response;
   try {
-    const response = await fetch(url, {
+    response = await fetch(url, {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(60000),
+      signal,
       headers: {
         "Content-Type": "application/json",
         Authorization: "Bearer " + key,
@@ -166,29 +190,49 @@ async function complete(settings, feature, messages) {
       body: JSON.stringify({
         model: settings[feature + "Model"],
         messages,
-        max_tokens: 2048,
+        // Some models count reasoning and visible text against the same budget.
+        // Omission lets the provider choose its default for this model.
+        ...(maxTokens != null && { max_tokens: maxTokens }),
       }),
     });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error();
-    }
-    const chunks = [];
-    let size = 0;
+  } catch (error) {
+    providerFailure(
+      signal.aborted || error?.name === "TimeoutError" ? "timeout" : "network",
+    );
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    providerFailure(rejectionReason(response.status));
+  }
+  const chunks = [];
+  let size = 0;
+  try {
     for await (const chunk of response.body) {
       size += chunk.length;
-      if (size > 1024 * 1024) throw new Error();
+      if (size > 1024 * 1024) break;
       chunks.push(chunk);
     }
-    const text = JSON.parse(Buffer.concat(chunks).toString()).choices[0].message
-      .content;
-    if (typeof text !== "string" || !text.trim() || text.includes(key))
-      throw new Error();
-    return text;
   } catch {
-    // Upstream bodies and network errors may contain credentials or private prompts.
-    fail("AI provider request failed", 502);
+    providerFailure(signal.aborted ? "timeout" : "network");
   }
+  if (size > 1024 * 1024) providerFailure("invalid_response");
+  let choice;
+  try {
+    choice = JSON.parse(Buffer.concat(chunks).toString())?.choices?.[0];
+  } catch {
+    providerFailure("invalid_response");
+  }
+  const text = choice?.message?.content;
+  if (choice?.finish_reason === "length") providerFailure("output_limit");
+  if (choice?.finish_reason === "content_filter") providerFailure("filtered");
+  if (
+    !choice?.message ||
+    (text != null && typeof text !== "string") ||
+    text?.includes(key)
+  )
+    providerFailure("invalid_response");
+  if (!text?.trim()) providerFailure("empty");
+  return text;
 }
 
 export function business({ db, seal, open, audit }) {
@@ -269,7 +313,11 @@ export function business({ db, seal, open, audit }) {
     const row = read.get(name);
     return row ? open(row.v) : fallback;
   }
-  const settings = () => state("config", structuredClone(defaults));
+  // Existing encrypted settings predate the optional output limits.
+  const settings = () => ({
+    ...structuredClone(defaults),
+    ...state("config", {}),
+  });
   function config() {
     const { todayKey, chatKey, ...visible } = settings();
     return { ...visible, todayKeySet: !!todayKey, chatKeySet: !!chatKey };
@@ -366,10 +414,13 @@ export function business({ db, seal, open, audit }) {
       fail("Today is disabled or unconfigured");
     }
     if (!manual && now.time < options.time) return;
-    // Claim before network I/O. A failed request or restart must not repeat the charge.
+    // Only a scheduled request consumes the automatic attempt before I/O.
+    // A failed manual refresh must not suppress a later scheduled brief.
     const claimed = transaction(() => {
-      if (!manual && state("attempt", {}).day === now.day) return false;
-      save.run("attempt", seal({ day: now.day }));
+      if (!manual) {
+        if (state("attempt", {}).day === now.day) return false;
+        save.run("attempt", seal({ day: now.day }));
+      }
       audit(manual ? "today.manual" : "today.scheduled", device);
       return true;
     });
@@ -382,7 +433,11 @@ export function business({ db, seal, open, audit }) {
         briefMessages(options, now),
       );
       const result = { text, at: Date.now() };
-      save.run("today", seal(result));
+      transaction(() => {
+        save.run("today", seal(result));
+        // An existing brief for the day avoids a second automatic charge.
+        if (manual) save.run("attempt", seal({ day: now.day }));
+      });
       return result;
     } catch (error) {
       audit("today.failed", device);

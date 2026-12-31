@@ -52,6 +52,8 @@ help_for() {
   nookctl config set provider https://api.example.com/v1
   nookctl config set time 07:00
   nookctl config set modules notes,tasks
+  nookctl config set todayMaxTokens 8192
+  nookctl config clear todayMaxTokens
   nookctl config set todayKey --stdin < KEY_FILE
   nookctl config clear chatKey
   nookctl configure < FILE.json
@@ -65,12 +67,15 @@ Fields · 配置字段
   modules        daily,tasks,notes,boards,schedule,loans,items
   todayModel     Today model ID
   chatModel      Web chat model ID
+  todayMaxTokens  Today output tokens, positive integer or default
+  chatMaxTokens   Web chat output tokens, positive integer or default
   todayKey       Today API key, write-only
   chatKey        Web chat API key, write-only
 
 Changing provider clears BOTH previous keys. 更换服务地址会清除两个旧密钥。
 Use --stdin for keys and clear to remove one. 密钥通过标准输入传入。
 Use [] for no modules. JSON patches take a native array and boolean.
+Clear a token limit to omit max_tokens. 留空或清除上限时使用 API 默认值。
 HELP
       ;;
     approve) echo "Check nookctl pending and use the eight-digit code within two minutes. Temporary devices cannot be admins." ;;
@@ -149,6 +154,14 @@ setting() {
     language) [[ $val == en || $val == zh ]] || invalid ;;
     time) [[ $val =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || invalid ;;
     todayModel | chatModel | timezone) [[ -n $val ]] || invalid ;;
+    todayMaxTokens | chatMaxTokens)
+      if [[ $val == default ]]; then
+        encoded=null
+      else
+        [[ $val =~ ^[1-9][0-9]{0,15}$ && $val -le 9007199254740991 ]] || invalid
+        encoded=$val
+      fi
+      ;;
     modules)
       encoded='['
       if [[ $val != '[]' ]]; then
@@ -204,6 +217,8 @@ Restarts {{.RestartCount}}' "$container"
     if (($# == 0)); then server config; fi
     if [[ $# == 2 && $1 == clear && ($2 == todayKey || $2 == chatKey) ]]; then
       printf '{"%s":""}' "$2" | configure
+    elif [[ $# == 2 && $1 == clear && ($2 == todayMaxTokens || $2 == chatMaxTokens) ]]; then
+      setting "$2" default
     elif [[ $# == 3 && $1 == set ]]; then
       setting "$2" "$3"
     else invalid; fi

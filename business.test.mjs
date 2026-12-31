@@ -289,3 +289,162 @@ test("chat downloads require opt-in and still advance the shared cursor", async 
   });
   assert.equal(page.records.length, 1);
 });
+
+test("Shanghai manual failure before 02:15 leaves the scheduled run available across restart", async (t) => {
+  const { configure, request, events, fetch, tick, restart } = fixture(t);
+  const clock = t.mock.method(Date, "now", () =>
+    Date.parse("2026-12-31T18:06:22Z"),
+  );
+  configure({
+    todayKey: "private-key",
+    todayModel: "deepseek-flash",
+    timezone: "Asia/Shanghai",
+    time: "02:15",
+    todayEnabled: true,
+  });
+  fetch.mock.mockImplementationOnce(async () =>
+    Response.json({
+      choices: [
+        {
+          finish_reason: "length",
+          message: { content: "", reasoning_content: "private reasoning" },
+        },
+      ],
+      usage: {
+        completion_tokens: 2048,
+        completion_tokens_details: { reasoning_tokens: 2048 },
+      },
+    }),
+  );
+  await assert.rejects(request("/today", {}), {
+    status: 502,
+    aiReason: "output_limit",
+  });
+  assert.deepEqual(await request("/today"), { at: 0, text: "" });
+  clock.mock.mockImplementation(() => Date.parse("2026-12-31T18:14:59Z"));
+  await tick();
+  assert.equal(fetch.mock.callCount(), 1);
+  clock.mock.mockImplementation(() => Date.parse("2026-12-31T18:15:49Z"));
+  const fresh = restart();
+  await Promise.all([fresh.tick(), fresh.tick()]);
+  assert.equal((await request("/today")).text, "Mock response");
+  await restart().tick();
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.deepEqual(
+    events.map(([event]) => event),
+    ["today.manual", "today.failed", "today.scheduled"],
+  );
+  assert.doesNotMatch(JSON.stringify(events), /private/);
+});
+
+test("Today and chat use API defaults, independent positive caps and explicit resets", async (t) => {
+  const { configure, request, calls, restart } = fixture(t);
+  const base = configure({
+    todayKey: "brief-key",
+    chatKey: "chat-key",
+    todayEnabled: true,
+  });
+  assert.equal(base.todayMaxTokens, null);
+  assert.equal(base.chatMaxTokens, null);
+  const both = async () => {
+    await request("/today", {});
+    await request("/chat", { messages: [{ role: "user", content: "hi" }] });
+    return calls.slice(-2).map((c) => c.data);
+  };
+  for (const call of await both()) {
+    for (const k of [
+      "max_tokens",
+      "max_completion_tokens",
+      "thinking",
+      "reasoning_effort",
+    ])
+      assert.ok(!(k in call));
+  }
+  for (const bad of [
+    -1,
+    0,
+    1.1,
+    "100",
+    "",
+    true,
+    Number.MAX_SAFE_INTEGER + 1,
+    {},
+    [],
+  ]) {
+    for (const key of ["chatMaxTokens", "todayMaxTokens"]) {
+      assert.throws(() => configure({ [key]: bad }), { status: 400 });
+    }
+  }
+  await request(
+    "/admin/config",
+    { todayMaxTokens: 7123, chatMaxTokens: 13000 },
+    "admin",
+  );
+  assert.equal(restart().config().todayMaxTokens, 7123);
+  assert.deepEqual(
+    (await both()).map((c) => c.max_tokens),
+    [7123, 13000],
+  );
+  await request("/admin/config", { todayMaxTokens: null }, "admin");
+  const [today, chat] = await both();
+  assert.ok(!("max_tokens" in today));
+  assert.equal(chat.max_tokens, 13000);
+  configure({ chatMaxTokens: null });
+  assert.deepEqual(restart().config(), base);
+  assert.ok((await both()).every((c) => !("max_tokens" in c)));
+});
+
+test("provider errors use only safe reasons and never replace a good brief with a partial one", async (t) => {
+  const { request, configure, fetch, events, tick } = fixture(t);
+  configure({ todayKey: "private-key", todayEnabled: true, time: "00:00" });
+  const saved = await request("/today", {});
+  const response = (body, reason) => async () =>
+    Response.json({
+      choices: [{ finish_reason: reason, message: { content: body } }],
+    });
+  for (const [failure, aiReason] of [
+    [response("private partial", "length"), "output_limit"],
+    [response(null, "content_filter"), "filtered"],
+    [response("  ", "stop"), "empty"],
+    [response("private-key", "stop"), "invalid_response"],
+    [async () => new Response("private data"), "invalid_response"],
+    [async () => new Response("x".repeat(1024 * 1024 + 1)), "invalid_response"],
+    [
+      async () => {
+        throw new Error("private hostname");
+      },
+      "network",
+    ],
+    [
+      async () => {
+        throw new DOMException("private url", "TimeoutError");
+      },
+      "timeout",
+    ],
+    ...[
+      [401, "auth"],
+      [403, "auth"],
+      [402, "billing"],
+      [408, "timeout"],
+      [429, "rate_limit"],
+      [400, "request"],
+      [504, "timeout"],
+      [503, "unavailable"],
+    ].map(([status, code]) => [
+      async () => new Response("private error", { status }),
+      code,
+    ]),
+  ]) {
+    fetch.mock.mockImplementationOnce(failure);
+    await assert.rejects(request("/today", {}), {
+      status: 502,
+      aiReason,
+      message: "AI provider request failed",
+    });
+    assert.deepEqual(await request("/today"), saved);
+  }
+  const count = fetch.mock.callCount();
+  await tick();
+  assert.equal(fetch.mock.callCount(), count);
+  assert.doesNotMatch(JSON.stringify(events), /private/);
+});

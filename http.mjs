@@ -256,9 +256,12 @@ export function http(s, { origin, login, web, proxy }) {
             ? e.status
             : 500;
         res.statusCode = status;
+        const provider = status === 502 && e.aiReason;
+        if (provider) console.error("AI provider request failed", provider);
         res.end(
           JSON.stringify({
             error: status === 500 ? "internal error" : e.message,
+            ...(provider ? { aiReason: provider } : {}),
             ...(status === 409 && e.records ? { records: e.records } : {}),
           }),
         );

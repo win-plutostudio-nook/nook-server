@@ -149,6 +149,11 @@ test("bad arguments never reach Docker or reveal input", (t) => {
   for (const args of [
     ["config", "set", "time", "25:00"],
     ["config", "set", "todayEnabled", "0"],
+    ["config", "set", "todayMaxTokens", "0"],
+    ["config", "set", "chatMaxTokens", "01"],
+    ["config", "set", "todayMaxTokens", "1.1"],
+    ["config", "set", "chatMaxTokens", "9007199254740992"],
+    ["config", "set", "todayMaxTokens", "1e5"],
     ["config", "set", "modules", "notes,notes"],
     ["config", "set", "modules", "admin"],
     ["config", "set", "provider", "http://example.test/v1"],
@@ -209,6 +214,10 @@ test("configuration sends typed JSON and secrets only through stdin", (t) => {
   for (const [args, expected, input] of [
     [["config", "set", "provider", provider], { provider }],
     [["config", "set", "todayEnabled", "true"], { todayEnabled: true }],
+    [["config", "set", "todayMaxTokens", "12345"], { todayMaxTokens: 12345 }],
+    [["config", "set", "chatMaxTokens", "5000"], { chatMaxTokens: 5000 }],
+    [["config", "set", "todayMaxTokens", "default"], { todayMaxTokens: null }],
+    [["config", "clear", "chatMaxTokens"], { chatMaxTokens: null }],
     [["config", "set", "todayEnabled", "false"], { todayEnabled: false }],
     [
       ["config", "set", "modules", "notes,tasks"],

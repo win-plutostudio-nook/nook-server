@@ -82,6 +82,7 @@ Help works offline, including `nookctl help COMMAND` and `nookctl COMMAND --help
 | `nookctl revoke DEVICE_ID` | Revoke a device using the ID from `devices`. |
 | `nookctl config` | Show server AI settings and whether each key is set. |
 | `nookctl config set FIELD VALUE` | Change one setting. See the field list below. |
+| `nookctl config clear todayMaxTokens` | Restore the API default for Today. Use `chatMaxTokens` for Web chat. |
 | `nookctl config clear todayKey` | Remove only the Today key. Use `chatKey` for Web chat. |
 | `nookctl configure < FILE.json` | Read a partial JSON object from a file on the host. |
 | `nookctl backup` | Create and verify a new encrypted snapshot and replace `/data/latest.nook`. |
@@ -112,6 +113,7 @@ Both features share one OpenAI-compatible HTTPS base URL. Only the server CLI ca
 | --- | --- |
 | `provider` | Trusted base URL such as `https://api.example.com/v1`, without credentials, query or fragment. |
 | `todayModel`, `chatModel` | Separate model IDs for Today and Web chat. |
+| `todayMaxTokens`, `chatMaxTokens` | Optional output token limits. A positive integer sends `max_tokens`. The default is `null`, which omits the parameter. |
 | `todayKey`, `chatKey` | Separate write-only API keys. `config` returns only `todayKeySet` and `chatKeySet` for these fields. |
 | `todayEnabled` | `true` or `false`. Today also needs its own key. |
 | `time`, `timezone` | 24-hour `HH:mm` and an IANA time zone. |
@@ -142,7 +144,18 @@ For a batch update, use JSON booleans and arrays. Omitted fields keep their valu
 printf '%s\n' '{"todayEnabled":true,"modules":["daily","tasks"]}' | nookctl configure
 ```
 
-AI calls are opt-in. Today sends selected records and Web chat sends supplied messages to the configured provider. The scheduler tries once per local day. Manual requests may incur additional charges.
+简报和网页对话的输出上限分别设置。留空或清除上限时，Nook 不发送 `max_tokens`，由 API 决定默认值。部分模型的推理和正文共用这个额度。升级前保存的配置也默认留空。
+
+Leave both output limits blank to use the provider's defaults. Some models count reasoning and the visible answer against the same budget. Set a limit only if you want to override that budget. To reset either override, run the corresponding command.
+
+```sh
+nookctl config clear todayMaxTokens
+nookctl config clear chatMaxTokens
+```
+
+AI calls are opt-in. Today sends selected records and Web chat sends supplied messages to the configured provider. The scheduler checks the configured time zone every minute. A successful manual refresh satisfies that day's schedule. A failed manual refresh leaves the scheduled attempt available. Each local day allows at most one automatic attempt, including after a restart. Manual requests may incur additional charges.
+
+If generation fails, check `nookctl audit` for the trigger and `nookctl logs` for the failure category. For example, `output_limit` means the provider stopped at a length limit. Nook keeps the previous brief and discards incomplete responses. The logs omit the provider's response body and API keys.
 
 ## Manual deployment
 

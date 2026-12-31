@@ -121,12 +121,57 @@ test("private proxy, first approval, web and desktop credentials, conflict, back
   await call("/sync", patch, native);
   const conflict = await call("/sync", patch, h, 409);
   assert.equal(conflict.body.records[0].rev, 1);
+  // Simulate an existing workspace whose encrypted config predates token limits.
+  s.run(
+    "INSERT INTO ai_state (k,v) VALUES (?,?)",
+    "config",
+    s.seal({ todayModel: "legacy-model" }),
+  );
+  const { body: legacy } = await call("/admin/config", undefined, h);
+  assert.equal(legacy.todayModel, "legacy-model");
+  assert.equal(legacy.todayMaxTokens, null);
+  assert.equal(legacy.chatMaxTokens, null);
   const config = await call(
     "/admin/config",
-    { todayKey: "private-test-value" },
+    {
+      todayKey: "private-test-value",
+      todayEnabled: true,
+      todayMaxTokens: 1234,
+    },
     h,
   );
   assert.equal(config.body.todayKey, undefined);
+  const failures = t.mock.method(console, "error", () => {});
+  const provider = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({
+      choices: [
+        {
+          finish_reason: "length",
+          message: { content: "private partial response" },
+        },
+      ],
+    }),
+  );
+  const failure = await call("/today", {}, native, 502);
+  assert.deepEqual(failure.body, {
+    error: "AI provider request failed",
+    aiReason: "output_limit",
+  });
+  assert.equal(
+    JSON.parse(provider.mock.calls[0].arguments[1].body).max_tokens,
+    1234,
+  );
+  assert.deepEqual(failures.mock.calls[0].arguments, [
+    "AI provider request failed",
+    "output_limit",
+  ]);
+  await call("/admin/config", { todayMaxTokens: null }, h);
+  await call("/today", {}, h, 502);
+  assert.ok(
+    !("max_tokens" in JSON.parse(provider.mock.calls[1].arguments[1].body)),
+  );
+  failures.mock.restore();
+  provider.mock.restore();
   await call("/admin/backup", {}, h);
   const backup = join(dir, "latest.nook");
   assert.ok(!readFileSync(backup).includes("secret-note"));

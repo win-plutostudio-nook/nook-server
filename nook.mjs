@@ -87,7 +87,14 @@ function main() {
       const server = http(s, { origin, login, web, proxy });
       server.listen(Number(PORT), "127.0.0.1", () => {
         const tick = () =>
-          s.app.tick().catch(() => console.error("Today generation failed"));
+          s.app
+            .tick()
+            .catch((error) =>
+              console.error(
+                "Today generation failed",
+                error?.aiReason ?? "internal",
+              ),
+            );
         setInterval(tick, 60000);
         tick();
         const maintain = () => {
