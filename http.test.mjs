@@ -167,3 +167,100 @@ test("private proxy, first approval, web and desktop credentials, conflict, back
   await call("/logout", {}, h);
   await call("/session", undefined, h, 401);
 });
+
+test("private Web cache negotiates encodings, revalidates live files and never serves API or guest content from cache", async (t) => {
+  const { mkdirSync, writeFileSync, renameSync } = await import("node:fs");
+  const { brotliDecompressSync, gunzipSync } = await import("node:zlib");
+  const dir = mkdtempSync(join(tmpdir(), "nook-cache-"));
+  const web = join(dir, "web");
+  mkdirSync(join(web, "assets"), { recursive: true });
+  const path = "/assets/index-CBl-sA-5.js";
+  const content = Buffer.from("console.log('sample');\n".repeat(500));
+  for (const file of [path, "/index.html", "/sw.js", "/icon.png"])
+    writeFileSync(join(web, file), content);
+  const s = store(dir, dir, true);
+  const host = "nook.example.test";
+  const server = http(s, { origin: "https://" + host, login: "owner", web });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.close();
+    s.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  function get(path, headers = {}, method = "GET") {
+    return new Promise((resolve, reject) => {
+      request(
+        {
+          hostname: "127.0.0.1",
+          port: server.address().port,
+          method,
+          path,
+          headers: {
+            host,
+            "tailscale-user-login": "owner",
+            "accept-encoding": "gzip, br",
+            ...headers,
+          },
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () =>
+            resolve({
+              status: res.statusCode,
+              h: res.headers,
+              data: Buffer.concat(chunks),
+            }),
+          );
+          res.on("error", reject);
+        },
+      )
+        .on("error", reject)
+        .end();
+    });
+  }
+  const js = await get(path);
+  assert.equal(js.status, 200);
+  assert.equal(js.h["content-encoding"], "br");
+  assert.equal(js.h.vary, "Accept-Encoding");
+  assert.match(js.h["cache-control"], /^private, max-age=31536000, immutable$/);
+  assert.deepEqual(brotliDecompressSync(js.data), content);
+  assert.ok(js.data.length < content.length);
+  const head = await get(path, {}, "HEAD");
+  assert.equal(head.data.length, 0);
+  assert.equal(Number(head.h["content-length"]), js.data.length);
+  const gz = await get(path, { "accept-encoding": "br;q=0, gzip;q=0.9" });
+  assert.deepEqual(gunzipSync(gz.data), content);
+  assert.deepEqual(
+    (await get(path, { "accept-encoding": "br;q=0, gzip;q=0" })).data,
+    content,
+  );
+  assert.equal((await get(path, { "accept-encoding": "*;q=0" })).status, 406);
+  assert.equal((await get("/icon.png")).h["content-encoding"], undefined);
+  const cond = { "if-none-match": js.h.etag };
+  assert.equal((await get(path, cond)).status, 304);
+  for (const [url, headers, code] of [
+    [path, { ...cond, "tailscale-user-login": "guest" }, 403],
+    [path, { ...cond, host: "other.test" }, 403],
+    ["/api/v1/session", cond, 401],
+    ["/missing.js", cond, 404],
+  ]) {
+    const denied = await get(url, headers);
+    assert.equal(denied.status, code);
+    assert.equal(denied.h["cache-control"], "no-store");
+    assert.equal(denied.h["content-encoding"], undefined);
+    assert.equal(denied.h.etag, undefined);
+  }
+  for (const url of ["/", "/sw.js"]) {
+    const old = await get(url);
+    assert.equal(old.h["cache-control"], "private, no-cache");
+    const match = { "if-none-match": old.h.etag };
+    assert.equal((await get(url, match)).status, 304);
+    const next = Buffer.alloc(content.length, "x");
+    writeFileSync(join(web, "next"), next);
+    renameSync(join(web, "next"), join(web, url === "/" ? "index.html" : url));
+    const fresh = await get(url, match);
+    assert.equal(fresh.status, 200);
+    assert.deepEqual(brotliDecompressSync(fresh.data), next);
+  }
+});

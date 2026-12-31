@@ -1,6 +1,8 @@
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join, extname } from "node:path";
+import { promisify } from "node:util";
+import { brotliCompress, constants, gzip } from "node:zlib";
 import { auth } from "./auth.mjs";
 import { check } from "./store.mjs";
 
@@ -18,6 +20,121 @@ const mime = {
   ".ico": "image/x-icon",
   ".webp": "image/webp",
 };
+const brotli = promisify(brotliCompress);
+const compress = {
+  br: (data) =>
+    brotli(data, {
+      params: { [constants.BROTLI_PARAM_QUALITY]: 5 },
+    }),
+  gzip: promisify(gzip),
+};
+
+function encoding(header, compressible) {
+  const weights = new Map();
+  for (const item of (header ?? "").toLowerCase().split(",")) {
+    const [name, q = "1"] = item.trim().split(/\s*;\s*q\s*=\s*/);
+    weights.set(name, Number(q) <= 1 ? Number(q) : 0);
+  }
+  let best = "identity";
+  let weight = weights.get(best) ?? (weights.get("*") === 0 ? 0 : 0.001);
+  if (compressible) {
+    for (const name of ["gzip", "br"]) {
+      const q = weights.get(name) ?? weights.get("*") ?? 0;
+      if (q > 0 && q >= weight) {
+        best = name;
+        weight = q;
+      }
+    }
+  }
+  check(weight > 0, 406);
+  return best;
+}
+
+// Only called after the host and owner checks. Keep static variants separate
+// from the API and invalidate on a live replacement of the mounted Web build.
+function staticFiles(web) {
+  const variants = new Map();
+  const budget = 8 * 1024 ** 2;
+  let bytes = 0;
+  return async (file, { headers, method }, res) => {
+    const ext = extname(file);
+    check(mime[ext], 404);
+    const path = join(web, file);
+    const info = await stat(path, { bigint: true }).catch(() => null);
+    check(info?.isFile(), 404);
+    const tag = `W/"${info.ino}-${info.ctimeNs}-${info.size}"`;
+    const text = [
+      ".html",
+      ".js",
+      ".css",
+      ".json",
+      ".webmanifest",
+      ".svg",
+    ].includes(ext);
+    const format = encoding(
+      headers["accept-encoding"],
+      text && info.size <= budget,
+    );
+    const immutable =
+      /^\/assets\/[\w.-]+-[\w-]{8,}\.\w+$/.test(file) ||
+      /^\/fonts\/[\w-]+\.[0-9a-f]{8}\.woff2$/.test(file);
+    const cacheHeaders = {
+      "Cache-Control": immutable
+        ? "private, max-age=31536000, immutable"
+        : "private, no-cache",
+      ETag: tag,
+      ...(text && { Vary: "Accept-Encoding" }),
+    };
+    const matches = headers["if-none-match"]
+      ?.split(",")
+      .some(
+        (v) =>
+          v.trim() === "*" || v.trim().replace(/^W\//, "") === tag.slice(2),
+      );
+    if (matches) {
+      res.writeHead(304, cacheHeaders);
+      return res.end();
+    }
+    let data;
+    if (format === "identity") {
+      data = await readFile(path).catch(() => null);
+      check(data, 404);
+    } else {
+      const key = format + tag;
+      if (!variants.has(key)) {
+        const size = Number(info.size);
+        while (
+          variants.size &&
+          (bytes + size > budget || variants.size >= 128)
+        ) {
+          const oldest = variants.keys().next().value;
+          bytes -= variants.get(oldest).size;
+          variants.delete(oldest);
+        }
+        const result = readFile(path).then(compress[format]);
+        variants.set(key, { size, result });
+        bytes += size;
+      }
+      const entry = variants.get(key);
+      try {
+        data = await entry.result;
+      } catch (error) {
+        if (variants.get(key) === entry) {
+          variants.delete(key);
+          bytes -= entry.size;
+        }
+        throw error;
+      }
+      res.setHeader("Content-Encoding", format);
+    }
+    res.writeHead(200, {
+      ...cacheHeaders,
+      "Content-Type": mime[ext],
+      "Content-Length": data.length,
+    });
+    res.end(method === "HEAD" ? undefined : data);
+  };
+}
 async function bodyOf(req, max) {
   check(
     req.headers["content-type"]?.split(";")[0].toLowerCase() ===
@@ -54,6 +171,7 @@ export function http(s, { origin, login, web, proxy }) {
     "set NOOK_LOGIN or configure a trusted HTTPS proxy",
   );
   const route = auth(s, origin);
+  const serveFile = staticFiles(web);
   const limits = new Map();
   function limit(key, max) {
     const now = Date.now();
@@ -97,12 +215,7 @@ export function http(s, { origin, login, web, proxy }) {
             404,
           );
           const file = extname(u.pathname) ? u.pathname : "/index.html";
-          const type = mime[extname(file)];
-          check(type, 404);
-          const data = await readFile(join(web, file)).catch(() => null);
-          check(data, 404);
-          res.setHeader("Content-Type", type);
-          res.end(data);
+          await serveFile(file, req, res);
           return;
         }
         check(u.pathname.startsWith("/api/v1/") && method !== "HEAD", 404);
