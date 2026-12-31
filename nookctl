@@ -1,0 +1,325 @@
+#!/usr/bin/env node
+// Standalone host command. Only the existing container opens the workspace.
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+
+const container = process.env.NOOK_CONTAINER ?? "nook-server";
+const commands = {
+  status: ["", "Container state, image, start time and restarts · 服务状态"],
+  logs: [
+    "[--tail N] [-f]",
+    "Server output, last 100 lines by default · 运行日志",
+  ],
+  audit: ["", "Last 100 administrative and sync events · 活动记录"],
+  pending: ["", "List pending requests and request IDs · 待配对设备"],
+  approve: [
+    "CODE admin|write|read",
+    "Approve an eight-digit pairing code · 批准配对",
+  ],
+  deny: ["REQUEST_ID", "Reject a pending request · 拒绝配对"],
+  devices: ["", "List paired devices and device IDs · 已授权设备"],
+  revoke: ["DEVICE_ID", "Revoke one device · 撤销设备授权"],
+  config: [
+    "[set FIELD VALUE]",
+    "Show or change AI settings · 查看或修改 AI 配置",
+  ],
+  configure: ["< FILE.json", "Apply a partial JSON object · 批量修改配置"],
+  backup: [
+    "",
+    "Replace /data/latest.nook with a verified encrypted snapshot · 备份",
+  ],
+  restore: [
+    "FILE --to /data/NAME",
+    "Restore to a new directory · 恢复到新目录",
+  ],
+  recover: [
+    "--confirm",
+    "Revoke ALL devices, requests and invites · 撤销全部授权",
+  ],
+  init: ["", "Initialize a new workspace with Compose · 首次初始化"],
+  serve: ["", "Start the Compose service in the background · 启动服务"],
+  help: ["[COMMAND]", "Show command help · 查看帮助"],
+};
+
+const modules = [
+  "daily",
+  "tasks",
+  "notes",
+  "boards",
+  "schedule",
+  "loans",
+  "items",
+];
+const secrets = ["todayKey", "chatKey"];
+const fields = {
+  provider: "HTTPS OpenAI-compatible base URL, e.g. https://api.example.com/v1",
+  todayEnabled: "true | false",
+  time: "HH:mm (24-hour clock)",
+  timezone: "IANA time zone, e.g. America/Toronto",
+  language: "zh | en",
+  modules: modules.join(","),
+  todayModel: "Today model ID",
+  chatModel: "Web chat model ID",
+  todayKey: "Today API key, write-only",
+  chatKey: "Web chat API key, write-only",
+};
+
+function fail(message) {
+  console.error("nookctl: " + message);
+  process.exit(2);
+}
+
+function usage(name) {
+  if (!Object.hasOwn(commands, name)) fail("Unknown command. Run nookctl help");
+  return ("nookctl " + name + " " + commands[name][0]).trim();
+}
+
+function help(name) {
+  if (!name || name === "--help" || name === "-h") {
+    console.log("Nook Server   ·   nookctl COMMAND [ARGUMENTS]\n");
+    for (const [key, [, description]] of Object.entries(commands))
+      console.log("  " + usage(key).slice(8).padEnd(32) + description);
+    console.log("\nTry nookctl config --help or nookctl help approve");
+    return;
+  }
+  console.log(usage(name) + "\n" + commands[name][1]);
+  if (name === "config" || name === "configure") {
+    console.log(`
+  nookctl config
+  nookctl config set provider https://api.example.com/v1
+  nookctl config set time 07:00
+  nookctl config set modules notes,tasks
+  nookctl config set todayKey --stdin < KEY_FILE
+  nookctl config clear chatKey
+  nookctl configure < FILE.json
+
+Fields · 配置字段`);
+    for (const [key, description] of Object.entries(fields))
+      console.log("  " + key.padEnd(15) + description);
+    console.log(`
+Changing provider clears BOTH previous keys. 更换服务地址会清除两个旧密钥。
+Use --stdin for keys and clear to remove one. 密钥通过标准输入传入。
+Use [] for no modules. JSON patches take a native array and boolean.`);
+  } else if (name === "approve") {
+    console.log(
+      "Check the device name with nookctl pending. Use its code within two minutes.\nadmin = administrator, write = editor, read = viewer. Temporary devices cannot be admins.\nExample   nookctl approve CODE read",
+    );
+  } else if (name === "deny" || name === "revoke") {
+    console.log(
+      "Find the ID with nookctl " + (name === "deny" ? "pending" : "devices"),
+    );
+  } else if (name === "restore") {
+    console.log(
+      "Both paths are inside the container. The target must not exist.\nnookctl restore /data/latest.nook --to /data/recovered\nThe copy has a new workspace ID and no authorized devices. The live service stays on /data.",
+    );
+  } else if (name === "recover") {
+    console.log(
+      "This immediately invalidates all access. Pair again using the server terminal.\nWorkspace records are kept. To restore a snapshot, use nookctl help restore.",
+    );
+  } else if (name === "init" || name === "serve") {
+    console.log(
+      "Run in the Nook Server checkout with Compose variables set. See README.md.",
+    );
+  } else if (name === "logs") {
+    console.log(
+      "Use -f or --follow for live output. For access and sync events run nookctl audit.",
+    );
+  }
+}
+
+function docker(args, input) {
+  const result = spawnSync("docker", args, {
+    input,
+    stdio: [input === undefined ? "ignore" : "pipe", "inherit", "inherit"],
+  });
+  if (result.error) fail("Cannot run Docker. Check PATH and Docker access.");
+  process.exitCode = result.status ?? 1;
+}
+
+function server(...args) {
+  docker(["exec", container, "node", "nook.mjs", ...args]);
+}
+
+function stdin() {
+  if (process.stdin.isTTY) fail("Pipe input or redirect a protected file.");
+  try {
+    return readFileSync(0, "utf8");
+  } catch {
+    fail("Cannot read standard input.");
+  }
+}
+
+function configure(patch) {
+  if (
+    !patch ||
+    typeof patch !== "object" ||
+    Array.isArray(patch) ||
+    !Object.keys(patch).length ||
+    Object.keys(patch).some((k) => !Object.hasOwn(fields, k))
+  )
+    fail("Expected an object with known settings. Run nookctl config --help");
+  if (Object.hasOwn(patch, "provider")) {
+    const value = patch.provider;
+    const url = typeof value === "string" && URL.parse(value);
+    if (
+      !url ||
+      !/^https:\/\/[^/]/i.test(value) ||
+      url.username ||
+      url.password ||
+      /[?#\\\s]/.test(value)
+    )
+      fail(
+        "Use an HTTPS provider base URL without credentials, query or fragment.",
+      );
+  }
+  // Let the server validate the patch atomically. Never pass its values in argv.
+  docker(
+    ["exec", "-i", container, "node", "nook.mjs", "configure"],
+    JSON.stringify(patch),
+  );
+}
+
+function setting(field, value) {
+  if (secrets.includes(field)) {
+    if (value !== "--stdin") fail("Use --stdin for API keys.");
+    const key = stdin().replace(/\r?\n$/, "");
+    if (!/^[!-~]{1,8192}$/.test(key))
+      fail(
+        "Expected a non-empty, single-line API key. Use config clear to remove it.",
+      );
+    return key;
+  }
+  if (field === "todayEnabled") {
+    if (!["true", "false"].includes(value)) fail("Use true or false.");
+    return value === "true";
+  }
+  if (field === "modules") {
+    const items = value === "[]" ? [] : value.split(",").map((s) => s.trim());
+    if (
+      items.some((k) => !modules.includes(k)) ||
+      new Set(items).size !== items.length
+    )
+      fail("Expected unique module names. Run nookctl config --help");
+    return items;
+  }
+  if (field === "time" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(value))
+    fail("Use HH:mm in 24-hour time.");
+  if (field === "language" && !["zh", "en"].includes(value))
+    fail("Use zh or en.");
+  return value;
+}
+
+function main([name, ...args]) {
+  if (!name || name === "help") return help(args[0]);
+  if (name === "--help" || name === "-h") return help();
+  if (args.includes("--help") || args.includes("-h")) return help(name);
+  const invalid = () =>
+    fail("Usage: " + usage(name) + "\nRun nookctl " + name + " --help");
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(container))
+    fail("Invalid NOOK_CONTAINER.");
+  const [a, b, c] = args;
+  switch (name) {
+    case "status":
+      if (args.length) invalid();
+      return docker([
+        "container",
+        "inspect",
+        "--format",
+        "{{.Name}}  {{.State.Status}}  {{.Config.Image}}\nStarted  {{.State.StartedAt}}\nRestarts {{.RestartCount}}",
+        container,
+      ]);
+    case "logs": {
+      let tail = "100",
+        follow = false;
+      while (args.length) {
+        const flag = args.shift();
+        if (flag === "-f" || flag === "--follow") follow = true;
+        else if (flag === "--tail" && /^\d+$/.test(args[0]))
+          tail = args.shift();
+        else invalid();
+      }
+      return docker([
+        "logs",
+        "--tail",
+        tail,
+        ...(follow ? ["--follow"] : []),
+        container,
+      ]);
+    }
+    case "config":
+      if (!args.length) return server("config");
+      if (a === "clear" && args.length === 2 && secrets.includes(b))
+        return configure({ [b]: "" });
+      if (a !== "set" || args.length !== 3 || !Object.hasOwn(fields, b))
+        invalid();
+      return configure({ [b]: setting(b, c) });
+    case "configure": {
+      if (args.length) invalid();
+      const text = stdin();
+      let patch;
+      try {
+        patch = JSON.parse(text);
+      } catch {
+        fail("Invalid JSON on standard input.");
+      }
+      return configure(patch);
+    }
+    case "init":
+    case "serve": {
+      if (args.length || container !== "nook-server") invalid();
+      const action =
+        name === "init"
+          ? ["run", "--rm", "nook", "init"]
+          : ["up", "-d", "nook"];
+      return docker(["compose", "-f", "./compose.yaml", ...action]);
+    }
+    case "restore":
+      if (
+        args.length !== 3 ||
+        b !== "--to" ||
+        !/^\/data\/[\w.-]+\.nook$/.test(a) ||
+        !/^\/data\/[\w-]+$/.test(c)
+      )
+        invalid();
+      return docker([
+        "exec",
+        "-e",
+        "NOOK_HOME=" + c,
+        container,
+        "node",
+        "nook.mjs",
+        "restore",
+        a,
+      ]);
+    case "recover":
+      if (args.length !== 1 || a !== "--confirm") invalid();
+      break;
+    case "approve":
+      if (
+        args.length !== 2 ||
+        !/^\d{8}$/.test(a) ||
+        !["admin", "write", "read"].includes(b)
+      )
+        invalid();
+      break;
+    case "deny":
+    case "revoke":
+      if (
+        args.length !== 1 ||
+        !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(a)
+      )
+        invalid();
+      break;
+    case "pending":
+    case "devices":
+    case "audit":
+    case "backup":
+      if (args.length) invalid();
+      break;
+    default:
+      invalid();
+  }
+  return server(name, ...args);
+}
+
+main(process.argv.slice(2));
