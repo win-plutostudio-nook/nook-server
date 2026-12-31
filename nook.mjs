@@ -23,7 +23,7 @@ const {
 } = process.env;
 function main() {
   if (!cmd || cmd === "help")
-    return "init | serve | pending | approve CODE [admin|read|write] | deny ID | devices | revoke ID | recover --confirm | audit | config | configure < JSON | backup | restore FILE (new data directory only)";
+    return "init | serve | pending | approve CODE <admin|read|write> | deny ID | devices | revoke ID | recover --confirm | audit | config | configure < JSON | backup | restore FILE (new data directory only)";
   if (cmd === "restore")
     check(
       arg &&

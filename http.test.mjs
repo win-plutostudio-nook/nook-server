@@ -77,8 +77,11 @@ test("private proxy, first approval, web and desktop credentials, conflict, back
   const { body: admin } = await call("/pair/start", { name: "admin" });
   assert.equal((await call("/pair/claim", admin)).body.pending, true);
   assert.equal(JSON.stringify(s.pending()).includes(admin.code), false);
-  s.approve(admin.code);
+  assert.throws(() => s.approve(admin.code), /choose a device role/);
+  assert.equal((await call("/pair/claim", admin)).body.pending, true);
+  s.approve(admin.code, "admin");
   const session = await call("/pair/claim", admin);
+  assert.equal(session.body.role, "admin");
   assert.equal(session.body.token, undefined);
   const cookies = session.headers["set-cookie"];
   assert.ok(

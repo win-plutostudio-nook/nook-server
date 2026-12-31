@@ -37,7 +37,7 @@ docker exec -i nook-server node nook.mjs configure < /secure/config.json
 docker exec nook-server node nook.mjs backup
 ```
 
-The CLI also accepts write or read in place of admin. Without a role the first grant creates an administrator and subsequent grants are read-only. Device access, pending approvals, backups, audit events and AI settings are available in the Web administrator view. If every device is lost, use `node nook.mjs recover --confirm` in the container to revoke all devices and pending requests. Pair again using the terminal. Control of the host equals control of this workspace.
+Every CLI approval requires a role. Use `admin` for the first trusted administrator, `write` for editing or `read` for viewing. Device access, pending approvals, backups, audit events and AI settings are available in the Web administrator view. If every device is lost, use `node nook.mjs recover --confirm` in the container to revoke all devices and pending requests. Pair again using the terminal. Control of the host equals control of this workspace.
 
 AI calls are opt-in. The CLI accepts partial JSON with provider (a trusted HTTPS OpenAI-compatible base URL ending in /v1), todayModel, chatModel, todayKey, chatKey, language (zh/en), time (HH:mm), timezone, modules and todayEnabled. Changing provider clears old keys. Keys are write-only. Configuring AI sends selected records or user messages to the chosen provider. The scheduler tries once per local day. Manual requests may incur additional charges.
 

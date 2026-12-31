@@ -32,12 +32,13 @@ test("desktop to encrypted storage and Web, then back to desktop", async (t) => 
       ),
     );
   };
-  // Only the IPC boundary is faked. Exercise the real storage queue and backup.
+  // Simulate the Tauri window while exercising the storage queue and backup.
   const db = new Map<string, string>(),
     settings = new Map<string, string>();
   const origin = "https://nook.example";
   let backups = 0;
   Object.assign(globalThis, {
+    document: { documentElement: { dataset: {} } },
     isTauri: true,
     localStorage: {
       setItem: (k: string, v: string) => settings.set(k, v),
@@ -81,7 +82,7 @@ test("desktop to encrypted storage and Web, then back to desktop", async (t) => 
 
           if (path === "/pair/start") {
             const r = await route(path, body);
-            store.approve(r.code);
+            store.approve(r.code, "admin");
             return reply(r);
           }
           if (path === "/pair/claim") {

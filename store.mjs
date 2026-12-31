@@ -112,9 +112,12 @@ export function store(dir, keys, create = false) {
     }));
   const logs = () => all("SELECT * FROM events ORDER BY rowid DESC LIMIT 100");
   function approve(code, role, actor = "cli", id) {
-    if (actor === "cli" && !role)
-      role = devices().some((d) => d.role === "admin") ? "read" : "admin";
-    check(["admin", "write", "read"].includes(role) && /^\d{8}$/.test(code));
+    check(
+      ["admin", "write", "read"].includes(role),
+      400,
+      "choose a device role: admin, write or read",
+    );
+    check(/^\d{8}$/.test(code));
     return atomic(() => {
       const r = get(
         "SELECT * FROM requests WHERE code=? AND expires>? AND role IS NULL",
