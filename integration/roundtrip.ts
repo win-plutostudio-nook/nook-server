@@ -118,14 +118,34 @@ test("desktop to encrypted storage and Web, then back to desktop", async (t) => 
     JSON.stringify([{ id: chat.id, title: chat.title, updated: 5 }]),
   );
   db.set("chat:" + chat.id, JSON.stringify(chat));
-  let data = { ...initial(), notes: [local] };
+  const meeting = {
+    id: uid(),
+    title: "Synthetic call",
+    duration: 7200000,
+    mode: "online" as const,
+    created: 1,
+    updated: 2,
+    summary: "Decision",
+    lines: Array.from({ length: 1800 }, (_, i) => ({
+      id: uid(),
+      at: i * 4000,
+      speaker: "s1",
+      text: "Release " + i,
+      translation: "发布 " + i,
+      target: "zh",
+    })),
+    speakers: { s1: "Speaker 1" },
+    notes: [{ id: uid(), at: 5000, text: "Check" }],
+    actions: [],
+  };
+  let data: Data = { ...initial(), notes: [local], meetings: [meeting] };
   const apply = (next: Data) => {
     data = next;
     return storage.persist(next);
   };
   await apply(data);
   const preview = await cloud.sync(data, apply);
-  assert.equal(preview.preview?.local, 1);
+  assert.equal(preview.preview?.local, 2);
   await cloud.sync(data, apply, { confirm: true });
   assert.equal(backups, 1);
   const req = await route("/pair/start", { name: "Phone" });
@@ -137,6 +157,12 @@ test("desktop to encrypted storage and Web, then back to desktop", async (t) => 
   await web.start();
   await web.sync();
   assert.equal(web.get("notes", local.id)?.body, local.body);
+  assert.deepEqual(web.get("meetings", meeting.id), meeting);
+  const legacy = await route("/sync?since=0");
+  assert.equal(
+    legacy.records.some((r: { kind: string }) => r.kind === "meetings"),
+    false,
+  );
   const fid = uid(),
     loanId = uid();
   await web.addFile(fid, "YQ==");

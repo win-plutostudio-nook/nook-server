@@ -191,3 +191,7 @@ The protocol uses /api/v1, record revisions, atomic batches, and retained tombst
 ## Interoperability check
 
 After installing dependencies in sibling checkouts named `desktop`, `server` and `web`, run `../desktop/node_modules/.bin/tsx integration/roundtrip.ts` here. This checks the two client sync implementations against the encrypted server store. It uses synthetic records, memory-backed browser storage and simulated Tauri IPC. It never reads a personal database or calls an AI provider.
+
+### Meeting records
+
+Clients that support meeting text add `&meetings=1` to sync reads and replay from cursor 0 on first use. Legacy callers skip meeting revisions, including deletions. Records share the existing encrypted store and conflict protocol. Recording bytes, recognition models and credentials stay off this route. Meetings are excluded from Today. Update the server before enabling meeting sync on desktop.

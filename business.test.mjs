@@ -629,3 +629,46 @@ test("brief recurrence keeps monthly anchors, inclusive ends and the duration ac
   assert.equal(next.day, reminder.next);
   assert.ok(!("history" in next));
 });
+
+test("meeting text is opt-in on pull, including tombstones, and excludes audio", async (t) => {
+  const { push, pull, handle } = fixture(t);
+  const m = {
+    created: 1,
+    updated: 2,
+    title: "Review",
+    mode: "online",
+    duration: 3000,
+    summary: "",
+    speakers: { a: "A" },
+    notes: [],
+    actions: [],
+    lines: [{ id: "1", speaker: "a", at: 2, text: "Hello" }],
+  };
+  const read = () =>
+    handle({
+      path: "/sync",
+      method: "GET",
+      query: new URLSearchParams("since=0&meetings=1"),
+      user: { id: "web", role: "read" },
+    });
+  await assert.rejects(
+    push(change("m", "meetings", { ...m, audio: "private" })),
+  );
+  await assert.rejects(
+    push(change("m", "meetings", { ...m, eventId: { audio: "private" } })),
+  );
+  await assert.rejects(
+    push(
+      change("m", "meetings", {
+        ...m,
+        lines: [{ ...m.lines[0], audio: "private" }],
+      }),
+    ),
+  );
+  await push(change("m", "meetings", m));
+  assert.deepEqual((await pull()).records, []);
+  assert.deepEqual((await read()).records[0].value, { id: "m", ...m });
+  await push(change("m", "meetings", null, 1));
+  assert.equal((await read()).records[0].value, null);
+  assert.deepEqual((await pull()).records, []);
+});

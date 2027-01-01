@@ -10,7 +10,7 @@ const modules = [
   "loans",
   "items",
 ];
-const kinds = [...modules, "files", "chats"];
+const kinds = [...modules, "files", "chats", "meetings"];
 const defaults = {
   todayEnabled: false,
   time: "07:00",
@@ -53,6 +53,68 @@ function validateChanges(changes) {
         ![".", "..", "__proto__", "prototype", "constructor"].includes(id),
     );
     check(value === null || (object(value) && value.id === id));
+    if (value && kind === "meetings") {
+      check(
+        Object.keys(value).every((k) =>
+          [
+            "id",
+            "created",
+            "updated",
+            "deleted",
+            "eventId",
+            "title",
+            "mode",
+            "duration",
+            "speakers",
+            "lines",
+            "notes",
+            "actions",
+            "summary",
+          ].includes(k),
+        ),
+      );
+      check(
+        typeof value.title === "string" &&
+          typeof value.summary === "string" &&
+          revision(value.created) &&
+          revision(value.updated) &&
+          revision(value.duration) &&
+          (value.deleted === undefined || revision(value.deleted)) &&
+          (value.eventId === undefined || typeof value.eventId === "string") &&
+          ["online", "room"].includes(value.mode) &&
+          object(value.speakers) &&
+          Object.values(value.speakers).every((s) => typeof s === "string"),
+      );
+      for (const [key, fields] of [
+        [
+          "lines",
+          ["id", "at", "speaker", "text", "translation", "target", "star"],
+        ],
+        ["notes", ["id", "at", "text"]],
+        ["actions", ["id", "at", "title", "owner", "due", "taskId"]],
+      ])
+        check(
+          Array.isArray(value[key]) &&
+            value[key].every(
+              (row) =>
+                object(row) &&
+                typeof row.id === "string" &&
+                Object.keys(row).every(
+                  (k) =>
+                    fields.includes(k) &&
+                    (k === "star"
+                      ? typeof row[k] === "boolean"
+                      : k === "at"
+                        ? revision(row[k])
+                        : typeof row[k] === "string"),
+                ) &&
+                (key === "actions"
+                  ? typeof row.title === "string"
+                  : revision(row.at) && typeof row.text === "string") &&
+                (key !== "lines" || typeof row.speaker === "string"),
+            ),
+        );
+    }
     if (value && (kind === "files" || kind === "chats")) {
       check(
         typeof value.content === "string" && Object.keys(value).length === 2,
@@ -253,7 +315,7 @@ export function business({ db, seal, open, audit }) {
     "SELECT rev,payload FROM sync_records WHERE lookup=?",
   );
   const after = db.prepare(
-    "SELECT payload FROM sync_records WHERE rev>? AND (kind!='chats' OR ?=1) ORDER BY rev",
+    "SELECT payload FROM sync_records WHERE rev>? AND (kind!='chats' OR ?=1) AND (kind!='meetings' OR ?=1) ORDER BY rev",
   );
   const upsert =
     db.prepare(`INSERT INTO sync_records(lookup,kind,rev,payload) VALUES (?,?,?,?)
@@ -275,7 +337,11 @@ export function business({ db, seal, open, audit }) {
     const raw = query?.get("since") ?? "0";
     check(/^\d+$/.test(raw) && revision(Number(raw)), "Invalid cursor");
     const records = Array.from(
-      after.iterate(Number(raw), query?.get("chats") === "1" ? 1 : 0),
+      after.iterate(
+        Number(raw),
+        query?.get("chats") === "1" ? 1 : 0,
+        query?.get("meetings") === "1" ? 1 : 0,
+      ),
       (row) => open(row.payload),
     );
     return {
