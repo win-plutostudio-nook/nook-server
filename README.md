@@ -153,6 +153,8 @@ nookctl config clear todayMaxTokens
 nookctl config clear chatMaxTokens
 ```
 
+Today uses the configured time zone. It includes unfinished daily items for today and tomorrow, excluding forwarded or converted items. Events have no completion state. Events without an end time stay on the schedule through their last day. After an event ends today, only notes with a recognizable later time that day are eligible for follow-up. Reminders use their current outstanding occurrence, including a single rescheduled date. These filters apply on the next generation and leave the saved brief intact.
+
 AI calls are opt-in. Today sends selected records and Web chat sends supplied messages to the configured provider. The scheduler checks the configured time zone every minute. A successful manual refresh satisfies that day's schedule. A failed manual refresh leaves the scheduled attempt available. Each local day allows at most one automatic attempt, including after a restart. Manual requests may incur additional charges.
 
 If generation fails, check `nookctl audit` for the trigger and `nookctl logs` for the failure category. For example, `output_limit` means the provider stopped at a length limit. Nook keeps the previous brief and discards incomplete responses. The logs omit the provider's response body and API keys.

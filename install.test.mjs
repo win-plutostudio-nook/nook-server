@@ -90,6 +90,7 @@ function fixture(t) {
     "nook.mjs",
     "store.mjs",
     "business.mjs",
+    "agenda.mjs",
     "auth.mjs",
     "http.mjs",
     "install.sh",

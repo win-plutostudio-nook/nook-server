@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { business } from "./business.mjs";
+import { calendarRows } from "./agenda.mjs";
 
 function fixture(t) {
   const db = new DatabaseSync(":memory:");
@@ -447,4 +448,184 @@ test("provider errors use only safe reasons and never replace a good brief with 
   await tick();
   assert.equal(fetch.mock.callCount(), count);
   assert.doesNotMatch(JSON.stringify(events), /private/);
+});
+
+test("Today distinguishes event times, later plans, outstanding reminders and active daily lists in the configured zone", async (t) => {
+  const { request, configure, calls, push } = fixture(t);
+  const clock = t.mock.method(Date, "now", () =>
+    Date.parse("2027-01-01T02:54Z"),
+  );
+  configure({
+    todayKey: "mock-key",
+    todayEnabled: true,
+    timezone: "Asia/Shanghai",
+  });
+  const day = "2027-01-01";
+  const entries = [
+    { title: "Old event", day: "2026-12-30", body: "15:00 Old plan" },
+    {
+      title: "Ended",
+      time: "08:00",
+      endTime: "09:00",
+      body: "08:00 Past plan，预计 11:30 左右去取书。明天 13:00 不属于今天。其他笔记。下午三点配送；下午3点半还书；16:30-17:00 取件；2027-01-02 18:00 next day；Call at 2 PM",
+    },
+    {
+      title: "At boundary",
+      time: "09:00",
+      endTime: "10:54",
+      body: "10:54 expired",
+    },
+    { title: "Ongoing", time: "08:00", endTime: "11:00" },
+    { title: "No end", time: "06:00" },
+    { title: "All day" },
+    {
+      title: "Overnight",
+      day: "2026-12-31",
+      time: "23:00",
+      endDay: "2027-01-01",
+      endTime: "12:00",
+    },
+    {
+      title: "Monthly",
+      day: "2026-09-01",
+      time: "14:00",
+      repeat: { unit: "month", interval: 1 },
+    },
+    {
+      title: "Series finished",
+      day: "2026-12-01",
+      repeat: { unit: "day", interval: 1, until: "2026-12-31" },
+    },
+    { title: "Still due", kind: "reminder", day: "2026-12-12" },
+    {
+      title: "First reminder",
+      kind: "reminder",
+      day: "2026-12-01",
+      next: "2026-12-27",
+      once: {
+        title: "Rescheduled",
+        day: "2027-01-02",
+        body: "",
+        time: "09:00",
+        minutesBefore: [],
+      },
+    },
+    { title: "Completed", kind: "reminder", completed: 1 },
+  ];
+  const daily = [
+    { title: "Current" },
+    { title: "Tomorrow", day: "2027-01-02" },
+    { title: "Skip yesterday", day: "2026-12-31" },
+    { title: "Skip later", day: "2027-01-03" },
+    { title: "Skip done", done: 1 },
+    { title: "Skip moved", forwarded: "new" },
+    { title: "Skip converted", converted: "work" },
+  ];
+  await push(
+    ...entries.map((row, i) =>
+      change(String(i), "schedule", { day, kind: "event", ...row }),
+    ),
+    ...daily.map((row, i) => change(String(i), "daily", { day, ...row })),
+    change("overdue", "tasks", {
+      title: "Late task",
+      due: Date.now() - 86400000,
+      stage: "todo",
+    }),
+  );
+  await request("/today", {});
+  const [system, user] = calls[0].data.messages;
+  const rows = JSON.parse(user.content);
+  const text = JSON.stringify(rows);
+  assert.doesNotMatch(
+    text,
+    /Old event|Old plan|Ended|At boundary|Past plan|expired|不属于今天|其他笔记|Series finished|First reminder|Completed/,
+  );
+  assert.match(text, /11:30 左右去取书/);
+  assert.match(text, /下午三点配送/);
+  assert.match(text, /下午3点半还书/);
+  assert.match(text, /16:30-17:00 取件/);
+  assert.match(text, /Call at 2 PM/);
+  assert.doesNotMatch(text, /next day/);
+  for (const title of [
+    "Ongoing",
+    "No end",
+    "All day",
+    "Overnight",
+    "Monthly",
+    "Still due",
+    "Rescheduled",
+  ])
+    assert.ok(
+      rows.some((row) => row.title === title),
+      title,
+    );
+  assert.equal(rows.find((row) => row.title === "Monthly")?.day, "2027-01-01");
+  assert.equal(rows.find((row) => row.title === "Overnight")?.endTime, "12:00");
+  assert.equal(
+    rows.find((row) => row.title === "Rescheduled")?.day,
+    "2027-01-02",
+  );
+  assert.equal(rows.find((r) => r.title === "Ongoing").kind, "event");
+  assert.equal(rows.find((r) => r.title === "Still due").kind, "reminder");
+  assert.match(system.content, /never ask/i);
+  assert.match(text, /Late task/);
+  assert.match(text, /Current/);
+  assert.match(text, /Tomorrow/);
+  assert.doesNotMatch(text, /Skip/);
+  clock.mock.mockImplementation(() => Date.parse("2027-01-01T15:59Z"));
+  await request("/today", {});
+  const late = calls[1].data.messages[1].content;
+  assert.match(late, /No end/);
+  assert.doesNotMatch(late, /去取书|配送|还书|取件|Call at|Ongoing|Overnight/);
+  clock.mock.mockImplementation(() => Date.parse("2027-01-01T16:00Z"));
+  await request("/today", {});
+  assert.doesNotMatch(
+    calls[2].data.messages[1].content,
+    /No end|All day|Current/,
+  );
+});
+
+test("brief recurrence keeps monthly anchors, inclusive ends and the duration across midnight", () => {
+  const event = {
+    kind: "event",
+    day: "2024-01-31",
+    time: "22:00",
+    endDay: "2024-02-01",
+    endTime: "02:15",
+    repeat: { unit: "month", interval: 1, until: "2028-03-31" },
+  };
+  const slots = (day, time) => [...calendarRows(event, { day, time })];
+  assert.deepEqual(
+    slots("2028-03-01", "01:00").map((s) => [s.day, s.endDay]),
+    [["2028-02-29", "2028-03-01"]],
+  );
+  assert.deepEqual(
+    slots("2028-03-31", "12:00").map((s) => [s.day, s.endDay]),
+    [["2028-03-31", "2028-04-01"]],
+  );
+  assert.deepEqual(slots("2028-04-01", "02:15"), []);
+  const now = { day: "2027-03-14", time: "10:54" };
+  const weekly = {
+    kind: "event",
+    day: "2027-03-07",
+    time: "11:00",
+    repeat: { unit: "week", interval: 1 },
+  };
+  assert.deepEqual(
+    [...calendarRows(weekly, now)].map((s) => s.day),
+    ["2027-03-14"],
+  );
+  assert.deepEqual(
+    [...calendarRows({ ...weekly, repeat: { unit: "day", interval: 0 } }, now)],
+    [],
+  );
+  const reminder = {
+    kind: "reminder",
+    day: "2026-12-31",
+    next: "2027-03-15",
+    history: [{ title: "old" }],
+  };
+  const [next] = [...calendarRows(reminder, now)];
+  assert.equal(next.day, reminder.next);
+  assert.ok(!("history" in next));
 });

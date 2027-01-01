@@ -353,7 +353,7 @@ trap 'exit 1' HUP INT TERM
 say "Building Server ${revision:0:8} and Web ${web:0:8}…"
 mkdir -p "$work/build/web"
 git -C "$repo" archive "$revision" Dockerfile package.json package-lock.json \
-  nook.mjs store.mjs business.mjs auth.mjs http.mjs | (
+  nook.mjs store.mjs business.mjs agenda.mjs auth.mjs http.mjs | (
   umask 022
   tar -x -C "$work/build"
 )
