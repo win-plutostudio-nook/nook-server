@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { join, extname } from "node:path";
@@ -225,7 +226,11 @@ export function http(s, { origin, login, web, proxy }) {
             headers["sec-fetch-site"] === "same-origin",
           403,
         );
-        if (method === "POST" && !headers.authorization && headers.cookie)
+        if (
+          method === "POST" &&
+          headers.cookie &&
+          !/^Bearer [a-zA-Z0-9_-]{43}$/.test(headers.authorization ?? "")
+        )
           check(headers.origin === origin, 403);
         const path = u.pathname.slice("/api/v1".length);
         if (path === "/pair/start" || path === "/admin/approve")
@@ -237,11 +242,22 @@ export function http(s, { origin, login, web, proxy }) {
           ["/chat", "/today", "/admin/backup"].includes(path)
         )
           limit(path, 10);
+        const streaming = path === "/ai/stream";
+        if (streaming) limit(path, 60);
         const body =
           method === "POST"
-            ? await bodyOf(req, path === "/sync" ? 32 * 1024 ** 2 : 512 * 1024)
+            ? await bodyOf(
+                req,
+                path === "/sync" || streaming ? 32 * 1024 ** 2 : 512 * 1024,
+              )
             : {};
+        const disconnect = streaming ? new AbortController() : undefined;
+        if (streaming) res.once("close", () => disconnect.abort());
+        const signal = streaming
+          ? AbortSignal.any([disconnect.signal, AbortSignal.timeout(180000)])
+          : undefined;
         const value = await route({
+          signal,
           method,
           path,
           headers,
@@ -249,8 +265,22 @@ export function http(s, { origin, login, web, proxy }) {
           body,
           query: u.searchParams,
         });
+        if (streaming) {
+          for await (const frame of value) {
+            if (!res.headersSent)
+              res.writeHead(200, {
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "X-Accel-Buffering": "no",
+              });
+            if (!res.write(frame)) await once(res, "drain", { signal });
+          }
+          return res.end();
+        }
         res.end(JSON.stringify(value));
       } catch (e) {
+        // A partial provider response must fail as a stream, never as a
+        // successful completion or an appended JSON error.
+        if (res.headersSent || res.destroyed) return res.destroy();
         const status =
           Number.isInteger(e.status) && e.status >= 400 && e.status < 600
             ? e.status

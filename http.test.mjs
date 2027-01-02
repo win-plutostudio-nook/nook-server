@@ -1,3 +1,5 @@
+import { serverProvider } from "nook-ai-core/server";
+import { adapter, sse } from "nook-ai-core/ai/providers";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
@@ -44,7 +46,9 @@ test("private proxy, first approval, web and desktop credentials, conflict, back
             resolve({
               status: res.statusCode,
               headers: res.headers,
-              body: JSON.parse(buf),
+              body: res.headers["content-type"]?.startsWith("text/event-stream")
+                ? buf
+                : JSON.parse(buf),
             }),
           );
         },
@@ -169,6 +173,179 @@ test("private proxy, first approval, web and desktop credentials, conflict, back
   await call("/today", {}, h, 502);
   assert.ok(
     !("max_tokens" in JSON.parse(provider.mock.calls[1].arguments[1].body)),
+  );
+  await call("/ai", undefined, {}, 401);
+  await call("/ai/stream", {}, h, 409);
+  s.app.configure(
+    {
+      provider: "https://api.deepseek.com/v1/",
+      todayKey: "private-test-value",
+      chatModel: "deepseek-flash",
+    },
+    true,
+  );
+  const { body: adminView } = await call("/admin/config", undefined, h);
+  const ai = adminView.ai;
+  ai.providers[0].key = "chat-credential";
+  const saved = await call("/admin/config", { ai }, h);
+  const { body: runtime } = await call("/ai", undefined, native);
+  assert.doesNotMatch(
+    JSON.stringify([saved.body, runtime]),
+    /private-test-value|chat-credential/,
+  );
+  const translation = serverProvider(runtime, "translation");
+  assert.equal(translation.kind, "deepseek");
+  assert.equal(translation.effort, "none");
+  const wire = adapter(translation.api, translation.kind);
+  function makeRequest(p, tools = [], turn = []) {
+    return wire.body({
+      provider: p,
+      model: p.model,
+      effort: p.effort,
+      system: "test",
+      tools,
+      msgs: [{ role: "user", text: "hello", parts: [] }],
+      turn,
+    });
+  }
+  const payload = {
+    revision: runtime.revision,
+    feature: "translation",
+    body: makeRequest(translation),
+  };
+  assert.deepEqual(payload.body.thinking, { type: "disabled" });
+  assert.equal(payload.body.reasoning_effort, undefined);
+  await call("/ai/stream", payload, {}, 401);
+  await call("/ai/stream", payload, { ...h, origin: "" }, 403);
+  await call("/ai/stream", { ...payload, revision: ai.revision }, native, 409);
+  for (const patch of [
+    { model: "other" },
+    { stream: false },
+    { thinking: { type: "enabled" } },
+    { path: "/files" },
+    { messages: [{ file_id: "saved" }] },
+    { tools: [{ type: "mcp" }] },
+  ])
+    await call(
+      "/ai/stream",
+      { ...payload, body: { ...payload.body, ...patch } },
+      native,
+      400,
+    );
+  assert.equal(provider.mock.calls.length, 2);
+  const streamHeaders = {
+    "Content-Type": "text/event-stream",
+    "Set-Cookie": "private-cookie",
+  };
+  const frame =
+    'data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+  provider.mock.mockImplementationOnce(
+    () => new Response(frame, { headers: streamHeaders }),
+  );
+  const success = await call("/ai/stream", payload, native);
+  assert.equal(success.body, frame);
+  assert.equal(success.headers["cache-control"], "no-store");
+  assert.equal(success.headers["set-cookie"], undefined);
+  const [upstream, options] = provider.mock.calls[2].arguments;
+  assert.equal(upstream, "https://api.deepseek.com/v1/chat/completions");
+  assert.equal(options.headers.Authorization, "Bearer chat-credential");
+  assert.equal(options.redirect, "error");
+  assert.deepEqual(JSON.parse(options.body), payload.body);
+  const chat = serverProvider(runtime, "chat");
+  const tools = [
+    {
+      name: "search_nook",
+      description: "Test",
+      schema: { type: "object", properties: {} },
+    },
+  ];
+  const delta = {
+    reasoning_content: "lookup",
+    tool_calls: [
+      {
+        index: 0,
+        id: "call-1",
+        type: "function",
+        function: { name: "search_nook", arguments: "{}" },
+      },
+    ],
+  };
+  const toolFrame =
+    "data: " +
+    JSON.stringify({ choices: [{ delta, finish_reason: "tool_calls" }] }) +
+    "\n\ndata: [DONE]\n\n";
+  provider.mock.mockImplementationOnce(
+    () => new Response(toolFrame, { headers: streamHeaders }),
+  );
+  const streamed = await call(
+    "/ai/stream",
+    { ...payload, feature: "chat", body: makeRequest(chat, tools) },
+    native,
+  );
+  const parser = wire.parser([], Date.now);
+  const events = sse((value) => parser.feed(value));
+  events.push(streamed.body);
+  events.end();
+  const round = parser.finish();
+  assert.equal(round.calls[0].name, "search_nook");
+  const turn = [
+    ...round.items,
+    ...wire.results([{ id: round.calls[0].id, output: "found" }]),
+  ];
+  provider.mock.mockImplementationOnce(
+    () => new Response(frame, { headers: streamHeaders }),
+  );
+  await call(
+    "/ai/stream",
+    { ...payload, feature: "chat", body: makeRequest(chat, tools, turn) },
+    native,
+  );
+  const sent = JSON.parse(provider.mock.calls.at(-1).arguments[1].body);
+  assert.equal(sent.messages.at(-2).reasoning_content, "lookup");
+  assert.deepEqual(sent.messages.at(-1), {
+    role: "tool",
+    tool_call_id: "call-1",
+    content: "found",
+  });
+  for (const upstream of [
+    () =>
+      new Response("chat-credential", {
+        status: 307,
+        headers: { Location: "https://other.invalid" },
+      }),
+    () =>
+      new Response('data: {"error":{"message":"private information"}}\n\n', {
+        headers: streamHeaders,
+      }),
+    () =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            for (const part of [
+              'data: {"choices":[{"delta":{"content":"chat-',
+              'credential"}}]}\n\n',
+            ])
+              c.enqueue(Buffer.from(part));
+            c.close();
+          },
+        }),
+        { headers: streamHeaders },
+      ),
+    () => {
+      throw Error("chat-credential");
+    },
+  ]) {
+    provider.mock.mockImplementationOnce(upstream);
+    const result = await call("/ai/stream", payload, h, 502);
+    assert.doesNotMatch(
+      JSON.stringify([result, failures.mock.calls.map((x) => x.arguments)]),
+      /chat-credential|private information|other.invalid/,
+    );
+  }
+  assert.ok(
+    !s
+      .get("SELECT v FROM ai_state WHERE k='config'")
+      .v.includes("chat-credential"),
   );
   failures.mock.restore();
   provider.mock.restore();

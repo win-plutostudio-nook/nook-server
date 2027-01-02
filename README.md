@@ -64,7 +64,7 @@ nookctl status
 
 ## nookctl
 
-使用 `nookctl help` 查看所有命令，使用 `nookctl config --help` 查看 AI 配置字段和示例。更换 Provider 会清除两个旧密钥。
+使用 `nookctl help` 查看所有命令，使用 `nookctl config --help` 查看 AI 配置字段和示例。旧版配置更换服务地址会清除两个旧密钥。
 
 Help works offline, including `nookctl help COMMAND` and `nookctl COMMAND --help`. Managed installations use the saved container ID. For other Docker deployments, run `./nookctl` in this checkout, optionally with `NOOK_CONTAINER=my-nook`. The CLI sends administrative commands to Node.js inside the server container.
 
@@ -105,9 +105,22 @@ nookctl devices
 
 Use `admin` for the first trusted administrator, `write` for editing or `read` for viewing. Desktop and Web administrators can manage devices, pending approvals, backups, audit events and AI settings. If every device is lost, use `nookctl recover --confirm` on the server and pair again using the terminal. Control of the host equals control of this workspace.
 
-### Server Today and Web chat
+### Server AI · 服务器 AI
 
-Both features share one OpenAI-compatible HTTPS base URL. Only the server CLI can change it. The server appends `/chat/completions`. **Changing the provider clears both previous keys.** Check the destination before entering replacement keys. Desktop AI chat has its own local settings.
+桌面端和移动网页版可以共用服务器 AI。管理员可按功能选择服务和模型。密钥加密保存在服务器，客户端只看到是否已设置。自定义 HTTPS 地址须通过服务器命令行配置。旧版对话和每日简报的密钥分别保留。聊天工具权限与定时简报的数据范围分开设置。
+
+Desktop and mobile Web can use the same server routes for chat, Today, translation and meeting minutes. Choosing the server leaves local settings intact. Translation and minutes use chat when their routes are omitted. For DeepSeek this translation fallback disables thinking. Today requires its own route and may share a provider with chat.
+
+- **Access.** Under `/api/v1`, only `write` and `admin` devices can read `GET /ai` or use `POST /ai/stream`. The latter accepts `{revision, feature, body}` with the shared adapter's streaming JSON. The server checks the model and request options, chooses the endpoint and credentials, and rejects redirects. Clients send extracted text or inline attachments. The proxy does not provide a Files API. It accepts up to 32 MiB per request and 60 stream requests per minute across the workspace. Streams time out after three minutes.
+- **Tools.** Clients intersect device permissions with `ai.modules` and check the revision again before writes. The defaults are `work, life, daily, notes, boards, calendar`. Repayments and meetings require explicit access. These settings govern tool access. Users can still submit text and files directly. Scheduled Today uses the separate top-level `modules` list.
+- **Administration.** Start with `ai` from `GET /admin/config` or `nookctl config`. Send the complete `ai` object, including its current `revision`, to `POST /admin/config` or `nookctl configure < FILE.json`. Include `providers`, `routes` and `modules`. Each route specifies `provider` (ID), `model` and `effort`. Reload after HTTP 409. Admins can select presets. Use the CLI to add or change a custom HTTPS endpoint. Keep secrets out of public fields, including URLs and system instructions.
+- **Keys.** Only `keySet` is returned. Omit a provider's `key` to retain it for the same ID, base URL and API. Set `key` to an empty string to clear it. Changing the destination drops the saved key. Removing a provider removes its key from the active encrypted configuration. Protect any JSON file containing new keys.
+
+### Legacy settings and Today schedule · 旧版配置与简报定时
+
+Existing workspaces expose separate Chat and Today providers without rewriting the encrypted settings. The old `POST /chat` still returns `{text}`. Until the first full `ai` save, it and scheduled Today use the original OpenAI-compatible `/chat/completions` endpoint. Only the CLI can change the shared URL, which clears both legacy keys. After a full save, use `ai` for provider, key, model and token settings. The scheduling fields below remain editable independently.
+
+首次保存完整的 `ai` 配置后，请通过 `ai` 修改服务、密钥、模型和输出上限。定时、时区、语言和简报范围仍可单独修改。
 
 | Field | Value |
 | --- | --- |
@@ -115,12 +128,12 @@ Both features share one OpenAI-compatible HTTPS base URL. Only the server CLI ca
 | `todayModel`, `chatModel` | Separate model IDs for Today and Web chat. |
 | `todayMaxTokens`, `chatMaxTokens` | Optional output token limits. A positive integer sends `max_tokens`. The default is `null`, which omits the parameter. |
 | `todayKey`, `chatKey` | Separate write-only API keys. `config` returns only `todayKeySet` and `chatKeySet` for these fields. |
-| `todayEnabled` | `true` or `false`. Today also needs its own key. |
+| `todayEnabled` | `true` or `false`. Today also needs a configured key. |
 | `time`, `timezone` | 24-hour `HH:mm` and an IANA time zone. |
 | `language` | `zh` or `en`. |
 | `modules` | A comma-separated selection of `daily,tasks,notes,boards,schedule,loans,items`. Use `'[]'` to select none. |
 
-Replace the example URL with your provider's base URL. Each command applies immediately.
+For legacy settings, replace the example URL with your provider's base URL. Each command applies immediately.
 
 ```sh
 nookctl config
@@ -155,7 +168,7 @@ nookctl config clear chatMaxTokens
 
 Today uses the configured time zone. It includes unfinished daily items for today and tomorrow, excluding forwarded or converted items. Events have no completion state. Events without an end time stay on the schedule through their last day. After an event ends today, only notes with a recognizable later time that day are eligible for follow-up. Reminders use their current outstanding occurrence, including a single rescheduled date. These filters apply on the next generation and leave the saved brief intact.
 
-AI calls are opt-in. Today sends selected records and Web chat sends supplied messages to the configured provider. The scheduler checks the configured time zone every minute. A successful manual refresh satisfies that day's schedule. A failed manual refresh leaves the scheduled attempt available. Each local day allows at most one automatic attempt, including after a restart. Manual requests may incur additional charges.
+AI calls are opt-in. The provider receives the selected records for Today, or the messages, attachments and permitted tool results supplied by the client. The scheduler checks the configured time zone every minute. A successful manual refresh satisfies that day's schedule. A failed manual refresh leaves the scheduled attempt available. Each local day allows at most one automatic attempt, including after a restart. Manual requests may incur additional charges.
 
 If generation fails, check `nookctl audit` for the trigger and `nookctl logs` for the failure category. For example, `output_limit` means the provider stopped at a length limit. Nook keeps the previous brief and discards incomplete responses. The logs omit the provider's response body and API keys.
 

@@ -91,6 +91,7 @@ function fixture(t) {
     "store.mjs",
     "business.mjs",
     "agenda.mjs",
+    "ai.mjs",
     "auth.mjs",
     "http.mjs",
     "install.sh",

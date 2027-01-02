@@ -391,7 +391,12 @@ test("Today and chat use API defaults, independent positive caps and explicit re
   assert.ok(!("max_tokens" in today));
   assert.equal(chat.max_tokens, 13000);
   configure({ chatMaxTokens: null });
-  assert.deepEqual(restart().config(), base);
+  const reset = restart().config();
+  assert.notEqual(reset.ai.revision, base.ai.revision);
+  assert.deepEqual(reset, {
+    ...base,
+    ai: { ...base.ai, revision: reset.ai.revision },
+  });
   assert.ok((await both()).every((c) => !("max_tokens" in c)));
 });
 
@@ -671,4 +676,250 @@ test("meeting text is opt-in on pull, including tombstones, and excludes audio",
   await push(change("m", "meetings", null, 1));
   assert.equal((await read()).records[0].value, null);
   assert.deepEqual((await pull()).records, []);
+});
+
+test("AI migration keeps separate keys by provider ID, checks revision and restricts custom destinations", async (t) => {
+  const { configure, config, request, restart, db } = fixture(t);
+  const legacy = configure(
+    {
+      provider: "https://example.invalid/v1",
+      chatKey: "private-chat",
+      todayKey: "private-today",
+      chatMaxTokens: 4096,
+    },
+    true,
+  );
+  const ai = legacy.ai;
+  assert.equal(ai.providers[0].maxTokens, 4096);
+  assert.deepEqual(ai.modules, [
+    "work",
+    "life",
+    "daily",
+    "notes",
+    "boards",
+    "calendar",
+  ]);
+  const runtime = await request("/ai");
+  assert.deepEqual(runtime.routes.minutes, runtime.routes.chat);
+  assert.deepEqual(runtime.routes.translation, runtime.routes.chat);
+  for (const path of ["/ai", "/ai/stream"])
+    await assert.rejects(
+      request(path, path === "/ai" ? undefined : {}, "read"),
+      { status: 403 },
+    );
+  await assert.rejects(request("/ai", {}), { status: 405 });
+  await assert.rejects(request("/ai/stream"), { status: 405 });
+  const [chat, today] = ai.providers;
+  for (const providers of [
+    [{ ...chat, base: "https://other.invalid" }, today],
+    [{ ...chat, api: "anthropic" }, today],
+    [
+      {
+        ...chat,
+        kind: "deepseek",
+        base: "https://api.deepseek.com.attacker.invalid",
+      },
+      today,
+    ],
+  ])
+    assert.throws(() => configure({ ai: { ...ai, providers } }), {
+      status: 403,
+    });
+  for (const patch of [
+    { providers: [chat, chat] },
+    { modules: ["meetings", "meetings"] },
+    { modules: ["files"] },
+    { routes: { chat: { provider: chat.id, model: "other", effort: "" } } },
+    { providers: [{ ...chat, key: "bad\nkey" }, today] },
+    { providers: [{ ...chat, base: "https://example.invalid?secret" }, today] },
+  ])
+    assert.throws(() => configure({ ai: { ...ai, ...patch } }, true), {
+      status: 400,
+    });
+  assert.deepEqual(config(), legacy);
+  const saved = await request(
+    "/admin/config",
+    { ai: { ...ai, providers: [today, chat], modules: ["meetings"] } },
+    "admin",
+  );
+  assert.deepEqual(restart().config(), saved);
+  assert.ok(saved.todayKeySet && saved.chatKeySet);
+  assert.equal(saved.ai.providers[0].keySet, true);
+  assert.notEqual(saved.ai.revision, ai.revision);
+  assert.doesNotMatch(
+    JSON.stringify([
+      saved,
+      runtime,
+      db.prepare("SELECT * FROM ai_state").all(),
+    ]),
+    /private-/,
+  );
+  assert.throws(() => configure({ ai }), { status: 409 });
+  const changed = configure(
+    {
+      ai: {
+        ...saved.ai,
+        providers: [
+          { ...today, key: "" },
+          { ...chat, base: "https://other.invalid" },
+        ],
+      },
+    },
+    true,
+  );
+  assert.equal(changed.chatKeySet, false);
+  assert.equal(changed.todayKeySet, false);
+  assert.deepEqual(configure({ time: "12:00" }).ai, changed.ai);
+});
+
+const eventResponse = (...events) =>
+  new Response(
+    events.map((x) => "data: " + JSON.stringify(x) + "\n\n").join(""),
+    { headers: { "Content-Type": "text/event-stream" } },
+  );
+test("new Today and old chat clients use configured core adapters and do not save truncated briefs", async (t) => {
+  const { request, configure, fetch, config, push } = fixture(t);
+  const ai = config().ai;
+  const [chat, today] = ai.providers;
+  const preset = (p, kind, api, base, key) => ({ ...p, kind, api, base, key });
+  configure({
+    todayEnabled: true,
+    modules: ["notes"],
+    ai: {
+      ...ai,
+      providers: [
+        preset(
+          chat,
+          "openai",
+          "responses",
+          "https://api.openai.com/v1",
+          "private-chat",
+        ),
+        preset(
+          today,
+          "anthropic",
+          "anthropic",
+          "https://api.anthropic.com",
+          "private-today",
+        ),
+      ],
+    },
+  });
+  await push(
+    change("n", "notes", { title: "Allowed" }),
+    change("t", "tasks", { title: "Excluded" }),
+  );
+  const todayEvents = [
+    {
+      type: "content_block_start",
+      index: 0,
+      content_block: { type: "text", text: "" },
+    },
+    {
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "text_delta", text: "计划" },
+    },
+  ];
+  fetch.mock.mockImplementationOnce(() =>
+    eventResponse(...todayEvents, { type: "message_stop" }),
+  );
+  const brief = await request("/today", {});
+  assert.equal(brief.text, "计划");
+  const [url, init] = fetch.mock.calls[0].arguments;
+  assert.equal(url, "https://api.anthropic.com/v1/messages");
+  assert.equal(init.headers["x-api-key"], "private-today");
+  assert.equal(init.redirect, "error");
+  assert.match(init.body, /Allowed/);
+  assert.doesNotMatch(init.body, /Excluded/);
+  fetch.mock.mockImplementationOnce(() => eventResponse(...todayEvents));
+  await assert.rejects(request("/today", {}), {
+    status: 502,
+    aiReason: "invalid_response",
+  });
+  assert.deepEqual(await request("/today"), brief);
+  fetch.mock.mockImplementationOnce(() =>
+    eventResponse(
+      { type: "response.output_text.delta", item_id: "i", delta: "reply" },
+      { type: "response.completed" },
+    ),
+  );
+  assert.deepEqual(
+    await request("/chat", { messages: [{ role: "user", content: "hello" }] }),
+    { text: "reply" },
+  );
+  const [endpoint, call] = fetch.mock.calls[2].arguments;
+  assert.equal(endpoint, "https://api.openai.com/v1/responses");
+  assert.equal(call.headers.Authorization, "Bearer private-chat");
+  assert.equal(JSON.parse(call.body).store, false);
+});
+
+test("legacy DeepSeek recognition only matches exact HTTPS bases and respects explicit routing", async (t) => {
+  const { configure, request } = fixture(t);
+  for (const base of [
+    "https://api.deepseek.com",
+    "https://api.deepseek.com/v1/",
+    "https://api.deepseek.com.evil.invalid",
+    "https://api.deepseek.com/v2",
+    "https://api.deepseek.com:8443",
+  ]) {
+    const { ai } = configure({ provider: base, chatKey: "private-chat" }, true);
+    const expected = [
+      "https://api.deepseek.com",
+      "https://api.deepseek.com/v1/",
+    ].includes(base);
+    assert.equal(ai.providers[0].kind, expected ? "deepseek" : "custom");
+    assert.equal(
+      (await request("/ai")).routes.translation.effort,
+      expected ? "none" : "",
+    );
+  }
+  const { ai } = configure(
+    { provider: "https://api.deepseek.com", chatKey: "private-chat" },
+    true,
+  );
+  ai.routes.translation = { ...ai.routes.chat, effort: "high" };
+  configure({ ai });
+  assert.equal((await request("/ai")).routes.translation.effort, "high");
+});
+
+test("stream delivers complete events before EOF and rejects subsequent error frames", async (t) => {
+  const { configure, request, fetch } = fixture(t);
+  const { ai } = configure({ chatKey: "private-chat" });
+  const first = 'data: {"choices":[{"delta":{"content":"你好"}}]}\n\n';
+  let controller;
+  fetch.mock.mockImplementationOnce(
+    () =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            controller = c;
+            const chunk = Buffer.from(first);
+            c.enqueue(chunk.subarray(0, chunk.length - 9));
+            c.enqueue(chunk.subarray(chunk.length - 9));
+          },
+        }),
+        { headers: { "Content-Type": "text/event-stream" } },
+      ),
+  );
+  const stream = await request("/ai/stream", {
+    revision: ai.revision,
+    feature: "chat",
+    body: {
+      model: ai.routes.chat.model,
+      messages: [{ role: "user", content: "hello" }],
+      stream: true,
+      stream_options: { include_usage: true },
+    },
+  });
+  assert.equal((await stream.next()).value, first);
+  controller.enqueue(
+    Buffer.from('event: error\ndata: {"error":{"message":"private-chat"}}\n\n'),
+  );
+  controller.close();
+  await assert.rejects(stream.next(), {
+    status: 502,
+    message: "AI provider request failed",
+    aiReason: "request",
+  });
 });
