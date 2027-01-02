@@ -401,7 +401,8 @@ test("private Web cache negotiates encodings, revalidates live files and never s
   mkdirSync(join(web, "assets"), { recursive: true });
   const path = "/assets/index-CBl-sA-5.js";
   const content = Buffer.from("console.log('sample');\n".repeat(500));
-  for (const file of [path, "/index.html", "/sw.js", "/icon.png"])
+  const worker = "/assets/pdf.worker.min-B5Yc7dP4.mjs";
+  for (const file of [path, worker, "/index.html", "/sw.js", "/icon.png"])
     writeFileSync(join(web, file), content);
   const s = store(dir, dir, true);
   const host = "nook.example.test";
@@ -444,6 +445,12 @@ test("private Web cache negotiates encodings, revalidates live files and never s
         .end();
     });
   }
+  // A single missing module prevents the entire offline shell from installing.
+  const module = await get(worker);
+  assert.equal(module.status, 200);
+  assert.equal(module.h["content-type"], "text/javascript");
+  assert.deepEqual(brotliDecompressSync(module.data), content);
+  assert.match(module.h["cache-control"], /immutable/);
   const js = await get(path);
   assert.equal(js.status, 200);
   assert.equal(js.h["content-encoding"], "br");

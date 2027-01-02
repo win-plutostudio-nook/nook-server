@@ -9,6 +9,7 @@ import { check } from "./store.mjs";
 
 const mime = {
   ".js": "text/javascript",
+  ".mjs": "text/javascript",
   ".html": "text/html",
   ".svg": "image/svg+xml",
   ".css": "text/css",
@@ -67,6 +68,7 @@ function staticFiles(web) {
     const text = [
       ".html",
       ".js",
+      ".mjs",
       ".css",
       ".json",
       ".webmanifest",
